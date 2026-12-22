@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+*.db
+mongo_data/
+storage/tmp_videos/*
+!storage/tmp_videos/.gitkeep
+storage/frames/*
+!storage/frames/.gitkeep
+storage/reports/*
+!storage/reports/.gitkeep

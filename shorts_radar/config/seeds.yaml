@@ -1,0 +1,36 @@
+youtube_shorts:
+  max_videos_per_channel: 15
+  request_delay_sec: [2.0, 4.0]
+  channels:
+    - name: "1분요리 뚝딱이형 (초간단 레시피)"
+      url: "https://www.youtube.com/@1min_cook/shorts"
+    - name: "띱 (2030 공감/스케치)"
+      url: "https://www.youtube.com/@ddip_/shorts"
+    - name: "너덜트 (2030 코미디)"
+      url: "https://www.youtube.com/@nerdult/shorts"
+    - name: "침착맨 (토크/트렌드)"
+      url: "https://www.youtube.com/@ChimChakMan_Official/shorts"
+
+instagram_reels:
+  actor_id: "apify/instagram-reel-scraper"
+  results_limit: 10
+  hashtags:
+    - "직장인공감"
+    - "초간단레시피"
+    - "자취꿀팁"
+  profile_urls: []
+
+tiktok:
+  actor_id: "clockworks/tiktok-scraper"
+  results_limit: 10
+  keywords:
+    - "직장인 공감"
+    - "자취 꿀템"
+    - "tiktokmademebuyit"
+  public_urls: []
+
+filter:
+  max_age_hours: 168
+  min_views: 30000
+  min_outlier_ratio: 1.5
+  max_samples_per_platform: 5
