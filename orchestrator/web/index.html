@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TrendFlow Studio — 숏폼 트렌드 · 소싱 · 스토어 자동화 워크플로우</title>
+  <meta name="description" content="바이럴 숏폼 수집, 키프레임 캡처, 키워드/상품 추출, 시장성 검증, Shopify/스마트스토어 초안 등록까지 한눈에 모니터링하는 통합 오케스트레이터" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f172a'/%3E%3Ctext x='16' y='21' font-family='sans-serif' font-size='14' font-weight='800' text-anchor='middle' fill='%23ffffff'%3ETF%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/css/app.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three.module.js",
+        "three/addons/controls/OrbitControls.js": "/vendor/OrbitControls.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Studio Header -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">TF</div>
+        <div>
+          <h1 class="brand-title">TrendFlow Studio</h1>
+          <div class="brand-meta">
+            <span id="storageBadge" class="meta-chip">DB 연결 확인 중</span>
+            <span id="costBadge" class="meta-chip">오늘 비용 $0.0000</span>
+          </div>
+        </div>
+      </div>
+
+      <nav class="main-nav" aria-label="Primary sections">
+        <button class="nav-tab active" data-view="workflow" id="tabWorkflow">Workflow</button>
+        <button class="nav-tab" data-view="candidates" id="tabCandidates">Candidates <span class="tab-count" id="cntCandidates">0</span></button>
+        <button class="nav-tab" data-view="drafts" id="tabDrafts">Store Drafts <span class="tab-count" id="cntDrafts">0</span></button>
+        <button class="nav-tab" data-view="ops" id="tabOps">Cost &amp; Ops</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button class="btn btn-secondary" id="btnReanalyze" title="기존 DB 원본으로 재크롤링 없이($0) 필터·추출·초안만 재실행">
+          재분석 ($0)
+        </button>
+        <button class="btn btn-primary" id="btnRunLive" title="사용자 검색어 증강 + 유튜브 실시간 수집부터 초안 생성까지 전체 실행">
+          실시간 실행
+        </button>
+      </div>
+    </header>
+
+    <!-- View 1: Unified Workflow Canvas (2D n8n + 3D Three.js) -->
+    <main class="view active" id="viewWorkflow">
+      <div class="workflow-split">
+        <section class="canvas-pane">
+          <div class="canvas-toolbar">
+            <div class="segmented">
+              <button class="seg-btn active" data-canvas="2d" id="btnCanvas2D">2D Flow</button>
+              <button class="seg-btn" data-canvas="3d" id="btnCanvas3D">3D Three.js</button>
+            </div>
+            <div class="toolbar-status">
+              <span id="runStatusDot" class="status-dot idle"></span>
+              <span id="runStatusText">대기 중 · 노드를 클릭해 상세 데이터와 재생 영상을 확인하세요</span>
+            </div>
+            <div class="toolbar-right">
+              <select id="selectCaptureMode" class="compact-select" title="키프레임 캡처 방식">
+                <option value="yt-dlp">Capture: yt-dlp / sb0</option>
+                <option value="browser">Capture: Browser &lt;video&gt;</option>
+              </select>
+              <button class="btn btn-ghost" id="btnResetView">뷰 초기화</button>
+            </div>
+          </div>
+
+          <!-- 2D n8n Interactive Graph -->
+          <div class="canvas-stage active" id="stage2D">
+            <div class="dag2d-viewport" id="dag2dViewport">
+              <div class="dag2d-world" id="dag2dWorld">
+                <svg class="dag2d-edges" id="dag2dEdges" viewBox="0 0 1840 480"></svg>
+                <div class="dag2d-nodes" id="dag2dNodes"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3D Three.js Interactive Graph -->
+          <div class="canvas-stage" id="stage3D">
+            <div class="dag3d-container" id="dag3dContainer"></div>
+            <div class="canvas-hint-3d">드래그: 회전 · 휠: 확대/축소 · 우클릭: 이동 · 노드 클릭: 상세 인스펙터</div>
+          </div>
+
+          <!-- Bottom Live Execution Log Drawer -->
+          <div class="log-strip" id="logStrip">
+            <div class="log-strip-header">
+              <span>실행 로그 (Live SSE)</span>
+              <button class="btn-link" id="btnToggleLog">접기</button>
+            </div>
+            <div class="log-strip-body" id="logBody"></div>
+          </div>
+        </section>
+
+        <!-- Right Node Inspector -->
+        <aside class="inspector-pane" id="inspectorPane">
+          <div class="inspector-empty">노드를 선택하면 입출력 데이터, 캡처 프레임, 재생 영상, API 초안이 표시됩니다.</div>
+        </aside>
+      </div>
+    </main>
+
+    <!-- View 2: Candidates Media Review Deck -->
+    <main class="view" id="viewCandidates">
+      <div class="page-wrap">
+        <div class="section-bar">
+          <div>
+            <h2 class="section-title">수집 영상 및 상품 후보 검토</h2>
+            <p class="section-desc">원본 영상 바로 재생 + 실제 추출 키프레임 + 키워드·리스크·마진 상한을 한 화면에서 검토하고 승인/보류/탈락을 결정합니다.</p>
+          </div>
+          <div class="filter-bar">
+            <input type="search" id="candidateSearch" class="text-input" placeholder="제목, 채널, 키워드 검색..." />
+            <div class="chip-filters" id="candidateFilters">
+              <button class="chip-btn active" data-filter="all">전체</button>
+              <button class="chip-btn" data-filter="captured">캡처 완료</button>
+              <button class="chip-btn" data-filter="physical">실물 후보</button>
+              <button class="chip-btn" data-filter="search">검색 유입</button>
+              <button class="chip-btn" data-filter="approved">승인됨</button>
+            </div>
+          </div>
+        </div>
+        <div class="candidate-grid" id="candidateGrid"></div>
+      </div>
+    </main>
+
+    <!-- View 3: Shopify & SmartStore Draft Queue -->
+    <main class="view" id="viewDrafts">
+      <div class="page-wrap">
+        <div class="section-bar">
+          <div>
+            <h2 class="section-title">Shopify · 스마트스토어 등록 초안 큐</h2>
+            <p class="section-desc">승인 게이트 및 규제/지재권 검증을 거친 실제 API 스펙 JSON 초안(DRY-RUN)입니다. API 키 연동 전까지 실서버로 전송되지 않습니다.</p>
+          </div>
+          <div class="chip-filters" id="draftFilters">
+            <button class="chip-btn active" data-store="all">전체 스토어</button>
+            <button class="chip-btn" data-store="shopify">Shopify</button>
+            <button class="chip-btn" data-store="smartstore">SmartStore</button>
+          </div>
+        </div>
+        <div class="draft-grid" id="draftGrid"></div>
+      </div>
+    </main>
+
+    <!-- View 4: Cost Ledger, Simulator & Connectors -->
+    <main class="view" id="viewOps">
+      <div class="page-wrap" id="opsContainer"></div>
+    </main>
+  </div>
+
+  <!-- Lightbox Modal for High-Res Frame Inspection -->
+  <div class="modal-backdrop" id="lightboxModal" hidden>
+    <div class="lightbox-card">
+      <div class="lightbox-header">
+        <span id="lightboxTitle">프레임 상세</span>
+        <button class="btn btn-ghost" id="btnCloseLightbox">닫기 ✕</button>
+      </div>
+      <img id="lightboxImg" src="" alt="Captured frame preview" />
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast-stack" id="toastStack"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

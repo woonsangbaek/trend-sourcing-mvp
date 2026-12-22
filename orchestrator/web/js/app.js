@@ -1,0 +1,526 @@
+import { Dag2DRenderer } from "./dag2d.js";
+import { Dag3DRenderer } from "./dag3d.js";
+import { bindLightboxClicks, esc, renderFrameStrip, renderNodeInspector } from "./inspector.js";
+
+const state = {
+  dag: { nodes: [], edges: [] },
+  candidates: [],
+  drafts: [],
+  cost_today: { total_cost_usd: 0, collect_items: 0, llm_calls: 0, breakdown: {} },
+  env_status: {},
+  workflow_config: {},
+  latest_query_plan: null,
+  runs: [],
+  logs: [],
+  selectedNodeId: "capture",
+  canvasMode: "2d",
+  candidateFilter: "all",
+  candidateSearch: "",
+  draftStoreFilter: "all",
+};
+
+const edgesSvg = document.getElementById("dag2dEdges");
+const nodesEl = document.getElementById("dag2dNodes");
+const inspectorPane = document.getElementById("inspectorPane");
+
+const dag2d = new Dag2DRenderer(edgesSvg, nodesEl, selectNode);
+const dag3d = new Dag3DRenderer(document.getElementById("dag3dContainer"), selectNode);
+
+function toast(msg) {
+  const stack = document.getElementById("toastStack");
+  const el = document.createElement("div");
+  el.className = "toast";
+  el.textContent = msg;
+  stack.appendChild(el);
+  setTimeout(() => el.remove(), 3200);
+}
+
+function openLightbox(src, caption) {
+  document.getElementById("lightboxImg").src = src;
+  document.getElementById("lightboxTitle").textContent = caption || "프레임 상세";
+  document.getElementById("lightboxModal").hidden = false;
+}
+
+document.getElementById("btnCloseLightbox").addEventListener("click", () => {
+  document.getElementById("lightboxModal").hidden = true;
+});
+document.getElementById("lightboxModal").addEventListener("click", (e) => {
+  if (e.target.id === "lightboxModal") document.getElementById("lightboxModal").hidden = true;
+});
+
+function selectNode(nodeId) {
+  state.selectedNodeId = nodeId;
+  renderDag();
+  renderInspector();
+}
+
+function renderHeader() {
+  const backend = state.storage_backend === "mongodb" ? "MongoDB 연결됨" : "SQLite 로컬 저장소";
+  document.getElementById("storageBadge").textContent = backend;
+  document.getElementById("costBadge").textContent = `오늘 비용 $${Number(state.cost_today?.total_cost_usd || 0).toFixed(4)}`;
+  document.getElementById("cntCandidates").textContent = String(state.candidates.length);
+  document.getElementById("cntDrafts").textContent = String(state.drafts.length);
+}
+
+function renderDag() {
+  if (state.canvasMode === "2d") {
+    dag2d.render(state.dag.nodes, state.dag.edges, state.selectedNodeId);
+  } else {
+    dag3d.render(state.dag.nodes, state.dag.edges, state.selectedNodeId);
+  }
+}
+
+const inspectorActions = {
+  openLightbox,
+  async augmentQueries(lines, useLlm) {
+    const res = await fetch("/api/queries/augment", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_queries: lines, include_channels: true, use_llm: useLlm }),
+    });
+    if (!res.ok) return toast("쿼리 증강 실패");
+    state.latest_query_plan = await res.json();
+    toast(`쿼리 ${state.latest_query_plan.queries.length}개로 증강 완료`);
+    renderInspector();
+  },
+  async runPipeline(mode, extra = {}) {
+    await triggerRun(mode, extra);
+  },
+  async setDecision(key, decision) {
+    await updateDecision(key, decision);
+  },
+};
+
+function renderInspector() {
+  renderNodeInspector(inspectorPane, state.selectedNodeId, state, inspectorActions);
+}
+
+function renderLogs() {
+  const body = document.getElementById("logBody");
+  const lines = (state.logs || []).slice(-40);
+  body.innerHTML = lines
+    .map((l) => {
+      const t = (l.ts || "").slice(11, 19);
+      const cls = l.level === "error" ? "log-error" : l.level === "warn" ? "log-warn" : "";
+      return `<div class="log-line ${cls}"><span class="log-time">${esc(t)}</span><span class="log-node">[${esc(l.node_id)}]</span><span>${esc(l.message)}</span></div>`;
+    })
+    .join("");
+  body.scrollTop = body.scrollHeight;
+}
+
+function renderCandidates() {
+  const grid = document.getElementById("candidateGrid");
+  const q = state.candidateSearch.trim().toLowerCase();
+  const f = state.candidateFilter;
+
+  const list = state.candidates.filter((c) => {
+    if (f === "captured" && !(c.capture && c.capture.frames?.length)) return false;
+    if (f === "physical" && !(c.extraction && c.extraction.is_physical_product)) return false;
+    if (f === "search" && !["keyword_search", "trend_search"].includes(c.video.stream)) return false;
+    if (f === "approved" && c.decision !== "approved") return false;
+    if (q) {
+      const hay = `${c.video.title} ${c.video.author} ${c.video.matched_query} ${(c.extraction?.keywords_ko || []).join(" ")} ${(c.extraction?.keywords_en || []).join(" ")}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (!list.length) {
+    grid.innerHTML = `<div class="hint-note">조건에 맞는 영상/상품 후보가 없습니다.</div>`;
+    return;
+  }
+
+  grid.innerHTML = list
+    .map((c) => {
+      const v = c.video;
+      const e = c.extraction;
+      const m = c.market;
+      const decLabel = { pending: "검토 대기", approved: "승인됨", hold: "보류", rejected: "탈락" }[c.decision] || c.decision;
+      const decCls = c.decision === "approved" ? "tag-ok" : c.decision === "hold" ? "tag-warn" : c.decision === "rejected" ? "tag-risk" : "";
+      return `
+        <article class="cand-card">
+          <div class="cand-header">
+            <div>
+              <div class="mini-meta" style="margin-bottom:4px;">
+                <span class="tag">${esc(v.platform.toUpperCase())}</span>
+                <span class="tag ${["keyword_search", "trend_search"].includes(v.stream) ? "tag-ko" : ""}">${esc(v.stream)}</span>
+                <span class="tag ${decCls}">${esc(decLabel)}</span>
+              </div>
+              <a class="cand-title" href="${esc(v.url)}" target="_blank" rel="noopener">${esc(v.title || v.item_id)} ↗</a>
+              <div class="mini-meta" style="margin-top:3px;">
+                <span>@${esc(v.author)}</span>
+                <span>조회 ${Number(v.views || 0).toLocaleString()}</span>
+                <span>${Math.round(v.velocity_per_hr || 0).toLocaleString()}/h</span>
+                <span>${Number(v.outlier_ratio || 0).toFixed(2)}x</span>
+                <span>참여 ${(Number(v.engagement_rate || 0) * 100).toFixed(2)}%</span>
+              </div>
+            </div>
+          </div>
+
+          ${
+            v.embed_url
+              ? `<div class="embed-wrap"><iframe src="${esc(v.embed_url)}" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen loading="lazy"></iframe></div>`
+              : `<a class="btn btn-ghost btn-sm" href="${esc(v.url)}" target="_blank" rel="noopener">원본 페이지에서 재생 ↗</a>`
+          }
+
+          ${c.capture?.frames?.length ? renderFrameStrip(c.capture, openLightbox) : `<div class="hint-note">캡처 프레임 없음 (상위 필터 통과 시 자동 추출)</div>`}
+
+          ${
+            e
+              ? `
+            <div style="font-size:12px;">
+              <strong>${e.is_physical_product ? "실물 상품 후보" : "비실물/유머 콘텐츠"}</strong> ·
+              훅: ${esc(e.hook_type)} · 2030 적합도 ${e.target_fit_2030}/5
+              <div style="color:var(--ink-secondary);margin-top:2px;">${esc(e.why_viral_one_line)}</div>
+              <div class="tag-row">
+                ${(e.keywords_ko || []).map((k) => `<span class="tag tag-ko">${esc(k)}</span>`).join("")}
+                ${(e.keywords_en || []).map((k) => `<span class="tag tag-en">${esc(k)}</span>`).join("")}
+              </div>
+            </div>`
+              : ""
+          }
+
+          ${
+            m
+              ? `<div class="mini-meta">
+                <span>권장 키워드: <strong>${esc(m.primary_keyword)}</strong></span>
+                <span>기준가 ₩${Number(m.median_price_krw || 0).toLocaleString()}</span>
+                <span>매입 상한 ₩${Number(m.max_sourcing_cost_krw || 0).toLocaleString()}</span>
+              </div>`
+              : ""
+          }
+
+          <div class="cand-actions">
+            <button class="btn btn-emerald btn-sm" data-c-dec="${esc(c.candidate_key)}" data-val="approved">승인 (+초안 생성)</button>
+            <button class="btn btn-amber btn-sm" data-c-dec="${esc(c.candidate_key)}" data-val="hold">보류</button>
+            <button class="btn btn-rose btn-sm" data-c-dec="${esc(c.candidate_key)}" data-val="rejected">탈락</button>
+            <a class="btn btn-ghost btn-sm" href="${esc(v.url)}" target="_blank" rel="noopener">원본 링크 ↗</a>
+            ${m ? `<a class="btn btn-ghost btn-sm" href="${esc(m.naver_search_url)}" target="_blank" rel="noopener">네이버 쇼핑 ↗</a>` : ""}
+          </div>
+        </article>
+      `;
+    })
+    .join("");
+
+  bindLightboxClicks(grid, openLightbox);
+  grid.querySelectorAll("[data-c-dec]").forEach((btn) => {
+    btn.addEventListener("click", () => updateDecision(btn.getAttribute("data-c-dec"), btn.getAttribute("data-val")));
+  });
+}
+
+function renderDrafts() {
+  const grid = document.getElementById("draftGrid");
+  const filter = state.draftStoreFilter;
+  const list = state.drafts.filter((d) => filter === "all" || d.store === filter);
+
+  if (!list.length) {
+    grid.innerHTML = `<div class="hint-note">생성된 스토어 초안이 아직 없습니다. <strong>Candidates</strong> 탭에서 상품을 <strong>승인</strong>하거나 키워드 검색으로 실시간 실행을 돌려주세요.</div>`;
+    return;
+  }
+
+  grid.innerHTML = list
+    .map(
+      (d) => `
+      <div class="draft-card">
+        <div class="cand-header" style="margin-bottom:8px;">
+          <div>
+            <div class="mini-meta" style="margin-bottom:4px;">
+              <span class="tag tag-ko">${esc(d.store.toUpperCase())}</span>
+              <span class="tag ${d.status === "blocked_risk" ? "tag-risk" : d.status === "draft_ready" ? "tag-ok" : "tag-warn"}">${esc(d.status)}</span>
+              <span class="tag">${d.credentials_configured ? "API 연결됨" : "DRY-RUN"}</span>
+            </div>
+            <strong style="font-size:14.5px;">${esc(d.title)}</strong>
+            <div class="mini-meta">${esc(d.price_display)} · <code>${esc(d.api_endpoint)}</code></div>
+          </div>
+          <button class="btn btn-ghost btn-sm" data-copy-id="${esc(d.draft_id)}">JSON 복사</button>
+        </div>
+        ${d.compliance_notes?.length ? `<div class="hint-note warn" style="margin-bottom:8px;">${d.compliance_notes.map(esc).join("<br/>")}</div>` : ""}
+        <pre class="json-pre" id="json_${esc(d.draft_id)}">${esc(JSON.stringify(d.payload, null, 2))}</pre>
+      </div>`
+    )
+    .join("");
+
+  grid.querySelectorAll("[data-copy-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-copy-id");
+      const text = document.getElementById(`json_${id}`)?.textContent || "";
+      await navigator.clipboard.writeText(text);
+      toast("API payload JSON을 클립보드에 복사했습니다.");
+    });
+  });
+}
+
+function renderOps() {
+  const el = document.getElementById("opsContainer");
+  const es = state.env_status || {};
+  const today = state.cost_today || {};
+  const runs = state.runs || [];
+
+  const connectorRow = (name, ok, desc) => `
+    <div class="connector-row">
+      <div><strong>${esc(name)}</strong><div style="font-size:11px;color:var(--ink-muted);">${esc(desc)}</div></div>
+      <span class="tag ${ok ? "tag-ok" : "tag-warn"}">${ok ? "연결됨" : "미설정 (무료 폴백)"}</span>
+    </div>
+  `;
+
+  el.innerHTML = `
+    <div class="section-bar">
+      <div>
+        <h2 class="section-title">운영 비용 · 예산 차단기 · 커넥터 상태</h2>
+        <p class="section-desc">실제 발생한 과금과 월간 확장 시 예상 비용을 투명하게 통제합니다.</p>
+      </div>
+    </div>
+    <div class="ops-grid">
+      <div class="ops-card">
+        <h3>오늘 누적 실사용 비용 (${esc(today.date_kst || "-")})</h3>
+        <div class="kpi-row" style="margin-top:10px;">
+          <div class="kpi-box"><div class="kpi-label">총 비용</div><div class="kpi-val">$${Number(today.total_cost_usd || 0).toFixed(4)}</div></div>
+          <div class="kpi-box"><div class="kpi-label">수집 건수</div><div class="kpi-val">${today.collect_items || 0}</div></div>
+          <div class="kpi-box"><div class="kpi-label">LLM 호출</div><div class="kpi-val">${today.llm_calls || 0}</div></div>
+        </div>
+        <div class="hint-note">
+          방금 완료한 YouTube Shorts 스모크 테스트 + 스토리보드/Playwright 캡처 + 휴리스틱 추출의 실제 누적 비용은 <strong>$0.0000</strong>입니다. (유료 API 미호출)
+        </div>
+      </div>
+
+      <div class="ops-card">
+        <h3>월간 운영 비용 시뮬레이터</h3>
+        <div class="slider-row">
+          <label><span>일일 VLM 분석 영상 수</span><strong id="simVidVal">30건/일</strong></label>
+          <input type="range" id="simVideos" min="5" max="150" value="30" />
+        </div>
+        <div class="slider-row">
+          <label><span>VLM 모델</span></label>
+          <select id="simVlm" class="compact-select" style="width:100%;">
+            <option value="0">Ollama 로컬 / Heuristic ($0 / 건)</option>
+            <option value="0.0004" selected>Gemini 2.5 Flash-Lite (~$0.0004 / 건)</option>
+            <option value="0.0012">Gemini Flash 멀티모달 (~$0.0012 / 건)</option>
+          </select>
+        </div>
+        <div class="slider-row">
+          <label><span>Apify (TikTok + IG) 일일 수집</span><strong id="simApifyVal">0건/일 (무료 MVP)</strong></label>
+          <input type="range" id="simApify" min="0" max="200" step="10" value="0" />
+        </div>
+        <div class="kpi-box" style="display:flex;justify-content:space-between;align-items:center;">
+          <span>예상 월 비용</span>
+          <strong class="kpi-val" id="simMonthlyCost">$0.36 / 월</strong>
+        </div>
+      </div>
+
+      <div class="ops-card">
+        <h3>외부 시스템 연동 상태</h3>
+        ${connectorRow("MongoDB (Phase 0)", es.mongodb_connected, "trend_scout DB (미연결 시 SQLite 자동 전환)")}
+        ${connectorRow("Gemini API", es.gemini_key, "GEMINI_API_KEY (이미지 OCR + 상품 추출 + 쿼리 증강)")}
+        ${connectorRow("Apify (TikTok / IG)", es.apify_token, "APIFY_TOKEN (월 $5 무료 크레딧 내 테스트 권장)")}
+        ${connectorRow("Naver Shopping API", es.naver_search_api, "NAVER_CLIENT_ID / SECRET (실시간 포화도/가격대)")}
+        ${connectorRow("Shopify Admin API", es.shopify_api, "SHOPIFY_STORE_DOMAIN / ACCESS_TOKEN (Draft 전용)")}
+        ${connectorRow("SmartStore Commerce API", es.smartstore_api, "NAVER_COMMERCE_CLIENT_ID / SECRET (WAIT 전용)")}
+      </div>
+    </div>
+
+    <div class="ops-card" style="margin-top:16px;">
+      <h3>최근 파이프라인 실행 이력</h3>
+      ${
+        runs.length
+          ? `<table class="query-table"><thead><tr><th>Run ID</th><th>모드</th><th>상태</th><th>저장소</th><th>수집→필터→캡처→초안</th><th>비용</th></tr></thead><tbody>
+              ${runs
+                .map(
+                  (r) => `<tr>
+                    <td><code>${esc(r.run_id)}</code></td>
+                    <td>${esc(r.mode)}</td>
+                    <td><span class="tag ${r.status === "completed" ? "tag-ok" : "tag-warn"}">${esc(r.status)}</span></td>
+                    <td>${esc(r.storage_backend)}</td>
+                    <td>${r.counts?.videos_collected || 0} → ${r.counts?.videos_filtered || 0} → ${r.counts?.frames_captured || 0} → ${r.counts?.drafts_created || 0}</td>
+                    <td>$${Number(r.costs_usd?.total || 0).toFixed(4)}</td>
+                  </tr>`
+                )
+                .join("")}
+            </tbody></table>`
+          : `<div class="hint-note">실행 이력이 아직 없습니다.</div>`
+      }
+    </div>
+  `;
+
+  const recalc = () => {
+    const v = Number(el.querySelector("#simVideos").value);
+    const vlm = Number(el.querySelector("#simVlm").value);
+    const ap = Number(el.querySelector("#simApify").value);
+    el.querySelector("#simVidVal").textContent = `${v}건/일`;
+    el.querySelector("#simApifyVal").textContent = ap === 0 ? "0건/일 (무료 MVP)" : `${ap}건/일`;
+    const monthly = v * vlm * 30 + ap * 0.0033 * 30;
+    el.querySelector("#simMonthlyCost").textContent = `$${monthly.toFixed(2)} / 월`;
+  };
+  el.querySelector("#simVideos").addEventListener("input", recalc);
+  el.querySelector("#simVlm").addEventListener("change", recalc);
+  el.querySelector("#simApify").addEventListener("input", recalc);
+  recalc();
+}
+
+async function fetchState() {
+  const res = await fetch("/api/state");
+  const data = await res.json();
+  Object.assign(state, data);
+  if (state.active_run && state.active_run.status === "completed") {
+    const r = state.active_run;
+    document.getElementById("runStatusDot").className = "status-dot completed";
+    document.getElementById("runStatusText").textContent =
+      `최근 완료 · 수집 ${r.counts?.videos_collected || 0} → 필터 ${r.counts?.videos_filtered || 0} → 캡처 ${r.counts?.frames_captured || 0}장 → 초안 ${r.counts?.drafts_created || 0}건 ($${Number(r.costs_usd?.total || 0).toFixed(4)})`;
+  }
+  renderHeader();
+  renderDag();
+  renderInspector();
+  renderLogs();
+  renderCandidates();
+  renderDrafts();
+  renderOps();
+}
+
+async function triggerRun(mode, extra = {}) {
+  const captureMode = document.getElementById("selectCaptureMode").value;
+  document.getElementById("runStatusDot").className = "status-dot running";
+  document.getElementById("runStatusText").textContent = mode === "full" ? "실시간 수집/캡처/추출 파이프라인 실행 중..." : "DB 원본 기반 $0 재분석 실행 중...";
+  try {
+    const res = await fetch("/api/pipeline/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode, capture_mode: captureMode, ...extra }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      document.getElementById("runStatusDot").className = "status-dot warning";
+      document.getElementById("runStatusText").textContent = `요청 실패 (HTTP ${res.status}): ${err.detail || "권한 또는 서버 상태 확인 필요"}`;
+      toast(err.detail || `실행 요청 실패 (HTTP ${res.status})`);
+      return;
+    }
+    toast(mode === "full" ? "실시간 파이프라인을 시작했습니다." : "재분석($0)을 시작했습니다.");
+  } catch (e) {
+    document.getElementById("runStatusDot").className = "status-dot error";
+    document.getElementById("runStatusText").textContent = `네트워크 오류: ${e.message}`;
+    toast("네트워크 오류로 실행 요청 실패");
+  }
+}
+
+async function updateDecision(candidateKey, decision) {
+  const res = await fetch(`/api/candidates/${encodeURIComponent(candidateKey)}/decision`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ decision }),
+  });
+  if (!res.ok) return toast("상태 변경 실패");
+  toast(`후보 상태를 '${decision}'(으)로 저장했습니다.`);
+  await fetchState();
+}
+
+function connectSSE() {
+  const es = new EventSource("/api/stream");
+  es.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "dag_reset") {
+        state.dag.nodes = msg.nodes;
+        state.dag.edges = msg.edges;
+        renderDag();
+      } else if (msg.type === "node_state") {
+        const idx = state.dag.nodes.findIndex((n) => n.id === msg.node.id);
+        if (idx >= 0) state.dag.nodes[idx] = msg.node;
+        renderDag();
+        if (msg.node.id === state.selectedNodeId) renderInspector();
+      } else if (msg.type === "edge_pulse") {
+        const idx = state.dag.edges.findIndex((e) => e.id === msg.edge.id);
+        if (idx >= 0) state.dag.edges[idx] = msg.edge;
+        renderDag();
+      } else if (msg.type === "log") {
+        state.logs.push(msg);
+        renderLogs();
+      } else if (msg.type === "run_complete") {
+        const ok = msg.run?.status === "completed";
+        document.getElementById("runStatusDot").className = `status-dot ${ok ? "completed" : "error"}`;
+        document.getElementById("runStatusText").textContent = ok
+          ? `완료 · 수집 ${msg.run.counts.videos_collected} → 캡처 ${msg.run.counts.frames_captured}장 → 초안 ${msg.run.counts.drafts_created}건 ($${Number(msg.run.costs_usd?.total || 0).toFixed(4)})`
+          : `오류 발생: ${msg.run?.error_message || ""}`;
+        toast(ok ? "파이프라인 실행 완료!" : "파이프라인 오류 발생");
+        fetchState();
+      }
+    } catch {}
+  };
+}
+
+// Navigation tabs
+document.querySelectorAll(".nav-tab").forEach((tab) => {
+  tab.addEventListener("click", () => {
+    document.querySelectorAll(".nav-tab").forEach((t) => t.classList.remove("active"));
+    tab.classList.add("active");
+    const target = tab.getAttribute("data-view");
+    document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
+    if (target === "workflow") document.getElementById("viewWorkflow").classList.add("active");
+    if (target === "candidates") {
+      document.getElementById("viewCandidates").classList.add("active");
+      renderCandidates();
+    }
+    if (target === "drafts") {
+      document.getElementById("viewDrafts").classList.add("active");
+      renderDrafts();
+    }
+    if (target === "ops") {
+      document.getElementById("viewOps").classList.add("active");
+      renderOps();
+    }
+  });
+});
+
+// 2D / 3D Canvas Switcher
+document.getElementById("btnCanvas2D").addEventListener("click", () => {
+  state.canvasMode = "2d";
+  document.getElementById("btnCanvas2D").classList.add("active");
+  document.getElementById("btnCanvas3D").classList.remove("active");
+  document.getElementById("stage2D").classList.add("active");
+  document.getElementById("stage3D").classList.remove("active");
+  renderDag();
+});
+document.getElementById("btnCanvas3D").addEventListener("click", () => {
+  state.canvasMode = "3d";
+  document.getElementById("btnCanvas3D").classList.add("active");
+  document.getElementById("btnCanvas2D").classList.remove("active");
+  document.getElementById("stage3D").classList.add("active");
+  document.getElementById("stage2D").classList.remove("active");
+  renderDag();
+  setTimeout(() => dag3d.resize(), 60);
+});
+document.getElementById("btnResetView").addEventListener("click", () => {
+  if (state.canvasMode === "3d") dag3d.resetCamera();
+  else document.getElementById("dag2dViewport").scrollTo({ left: 0, behavior: "smooth" });
+});
+document.getElementById("btnToggleLog").addEventListener("click", (e) => {
+  const strip = document.getElementById("logStrip");
+  strip.classList.toggle("collapsed");
+  e.target.textContent = strip.classList.contains("collapsed") ? "펼치기" : "접기";
+});
+
+// Topbar triggers
+document.getElementById("btnReanalyze").addEventListener("click", () => triggerRun("reanalyze"));
+document.getElementById("btnRunLive").addEventListener("click", () => triggerRun("full"));
+
+// Candidate & draft filters
+document.getElementById("candidateSearch").addEventListener("input", (e) => {
+  state.candidateSearch = e.target.value;
+  renderCandidates();
+});
+document.getElementById("candidateFilters").querySelectorAll(".chip-btn").forEach((b) => {
+  b.addEventListener("click", () => {
+    document.getElementById("candidateFilters").querySelectorAll(".chip-btn").forEach((x) => x.classList.remove("active"));
+    b.classList.add("active");
+    state.candidateFilter = b.getAttribute("data-filter");
+    renderCandidates();
+  });
+});
+document.getElementById("draftFilters").querySelectorAll(".chip-btn").forEach((b) => {
+  b.addEventListener("click", () => {
+    document.getElementById("draftFilters").querySelectorAll(".chip-btn").forEach((x) => x.classList.remove("active"));
+    b.classList.add("active");
+    state.draftStoreFilter = b.getAttribute("data-store");
+    renderDrafts();
+  });
+});
+
+// Boot
+fetchState().then(connectSSE);

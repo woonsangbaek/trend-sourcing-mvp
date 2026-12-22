@@ -10,3 +10,6 @@ storage/frames/*
 !storage/frames/.gitkeep
 storage/reports/*
 !storage/reports/.gitkeep
+orchestrator/storage/tmp_videos/*
+orchestrator/storage/frames/*
+orchestrator/storage/orchestrator.db
