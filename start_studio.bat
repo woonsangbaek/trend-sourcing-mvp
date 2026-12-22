@@ -9,6 +9,6 @@ if not exist ".venv\Scripts\python.exe" (
     python -m venv .venv
     .venv\Scripts\pip install -r requirements.txt
 )
-echo [2/2] Starting TrendFlow Studio at http://127.0.0.1:8765 ...
+echo [2/2] Starting TrendFlow Studio at http://127.0.0.1:8766 ...
 .venv\Scripts\python run_server.py
 pause

@@ -53,7 +53,7 @@
    .venv\Scripts\pip install -r requirements.txt
    .venv\Scripts\python run_server.py
    ```
-2. 브라우저에서 **`http://127.0.0.1:8765`** 접속
+2. 브라우저에서 **`http://127.0.0.1:8766`** 접속
 
 ### macOS / Linux
 ```bash
