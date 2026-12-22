@@ -64,7 +64,9 @@ def assert_collections_and_indexes(db) -> None:
 
 
 def init_test_db_schema() -> None:
-    init_js = (PROJECT_ROOT / "mongo" / "init" / "01_schema_and_indexes.js").read_text()
+    init_js = (PROJECT_ROOT / "mongo" / "init" / "01_schema_and_indexes.js").read_text(
+        encoding="utf-8"
+    )
     user = os.getenv("MONGO_ROOT_USER", "trend_admin")
     password = os.getenv("MONGO_ROOT_PASSWORD", "trend_local_dev_2026")
     cmd = [
@@ -83,7 +85,13 @@ def init_test_db_schema() -> None:
         "--authenticationDatabase",
         "admin",
     ]
-    proc = subprocess.run(cmd, input=init_js, text=True, capture_output=True, check=True)
+    proc = subprocess.run(
+        cmd,
+        input=init_js,
+        encoding="utf-8",
+        capture_output=True,
+        check=True,
+    )
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr)
 
