@@ -12,6 +12,7 @@ from typing import Any, Optional
 from core.models import (
     CaptureBundle,
     CapturedFrame,
+    DeepResearchJob,
     ExtractionResult,
     MarketCheck,
     ProductCandidate,
@@ -147,6 +148,11 @@ class UnifiedStore:
                     total_cost_usd REAL NOT NULL DEFAULT 0.0,
                     breakdown_json TEXT NOT NULL DEFAULT '{}',
                     updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS deep_research_jobs (
+                    interaction_id TEXT PRIMARY KEY,
+                    data_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
                 );
                 """
             )
@@ -415,6 +421,49 @@ class UnifiedStore:
                 "SELECT data_json FROM query_plans ORDER BY created_at DESC LIMIT 1"
             ).fetchone()
             return QueryPlan.model_validate_json(row["data_json"]) if row else None
+        finally:
+            conn.close()
+
+    def save_research_job(self, job: DeepResearchJob) -> None:
+        conn = self._conn()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO deep_research_jobs (interaction_id, data_json, created_at) VALUES (?, ?, ?)",
+                (job.interaction_id, job.model_dump_json(), job.created_at),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        if self.mongo_db is not None:
+            try:
+                self.mongo_db.deep_research_jobs.update_one(
+                    {"interaction_id": job.interaction_id},
+                    {"$set": job.model_dump()},
+                    upsert=True,
+                )
+            except Exception as exc:
+                logger.warning("[storage:mongo] save_research_job skipped: %s", exc)
+
+    def get_research_job(self, interaction_id: str) -> Optional[DeepResearchJob]:
+        conn = self._conn()
+        try:
+            row = conn.execute(
+                "SELECT data_json FROM deep_research_jobs WHERE interaction_id=?",
+                (interaction_id,),
+            ).fetchone()
+            return DeepResearchJob.model_validate_json(row["data_json"]) if row else None
+        finally:
+            conn.close()
+
+    def list_research_jobs(self, limit: int = 20) -> list[DeepResearchJob]:
+        conn = self._conn()
+        try:
+            rows = conn.execute(
+                "SELECT data_json FROM deep_research_jobs ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [DeepResearchJob.model_validate_json(r["data_json"]) for r in rows]
         finally:
             conn.close()
 

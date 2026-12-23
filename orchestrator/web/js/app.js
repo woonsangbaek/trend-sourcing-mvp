@@ -10,9 +10,13 @@ const state = {
   env_status: {},
   workflow_config: {},
   latest_query_plan: null,
+  gemini_models: [],
+  research_jobs: [],
   runs: [],
   logs: [],
   selectedNodeId: "capture",
+  selectedTaggerMode: "auto",
+  selectedGeminiModel: "gemini-3.5-flash-lite",
   canvasMode: "2d",
   candidateFilter: "all",
   candidateSearch: "",
@@ -72,11 +76,17 @@ function renderDag() {
 
 const inspectorActions = {
   openLightbox,
+  notify: toast,
   async augmentQueries(lines, useLlm) {
     const res = await fetch("/api/queries/augment", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ user_queries: lines, include_channels: true, use_llm: useLlm }),
+      body: JSON.stringify({
+        user_queries: lines,
+        include_channels: true,
+        use_llm: useLlm,
+        gemini_model: state.selectedGeminiModel,
+      }),
     });
     if (!res.ok) return toast("쿼리 증강 실패");
     state.latest_query_plan = await res.json();
@@ -88,6 +98,58 @@ const inspectorActions = {
   },
   async setDecision(key, decision) {
     await updateDecision(key, decision);
+  },
+  async importMuseJson(rawText) {
+    if (!rawText) return toast("가져올 JSON을 붙여넣어 주세요.");
+    let parsed;
+    try {
+      const obj = JSON.parse(rawText);
+      parsed = Array.isArray(obj) ? { items: obj } : obj;
+    } catch {
+      return toast("JSON 형식이 올바르지 않습니다.");
+    }
+    const res = await fetch("/api/instagram/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(parsed),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return toast(err.detail || "Meta Muse 릴스 가져오기 실패");
+    }
+    const data = await res.json();
+    toast(`인스타 릴스 가져오기 완료 (신규 ${data.imported}건 / 갱신 ${data.updated}건)`);
+    await fetchState();
+  },
+  async startDeepResearch(topic, agentId) {
+    const res = await fetch("/api/research/deep", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ topic, agent_id: agentId }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return toast(err.detail || "Deep Research 실행 실패");
+    }
+    const job = await res.json();
+    toast(`Deep Research 시작됨: ${job.topic} (~$${Number(job.estimated_cost_usd || 0).toFixed(2)})`);
+    await fetchState();
+  },
+  async pollDeepResearch(interactionId) {
+    const res = await fetch(`/api/research/deep/${encodeURIComponent(interactionId)}`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return toast(err.detail || "상태 조회 실패");
+    }
+    const job = await res.json();
+    toast(`리서치 상태: ${job.status}`);
+    await fetchState();
+  },
+  async cancelDeepResearch(interactionId) {
+    const res = await fetch(`/api/research/deep/${encodeURIComponent(interactionId)}/cancel`, { method: "POST" });
+    if (!res.ok) return toast("리서치 취소 실패");
+    toast("Deep Research 작업을 취소했습니다.");
+    await fetchState();
   },
 };
 
@@ -356,10 +418,68 @@ function renderOps() {
   recalc();
 }
 
+function populateModelSelector() {
+  const sel = document.getElementById("selectGeminiModel");
+  if (!sel) return;
+  const standardModels = (state.gemini_models || []).filter((m) => m.kind === "generate");
+  const drModels = (state.gemini_models || []).filter((m) => m.kind === "agent_deep_research");
+  const prev = sel.dataset.boundValue || `${state.selectedTaggerMode}:${state.selectedGeminiModel}`;
+
+  const genOpts = standardModels
+    .map((m) => `<option value="gemini:${esc(m.id)}">Gemini: ${esc(m.label)} (~$${m.est_cost_usd})</option>`)
+    .join("");
+  const drOpts = drModels
+    .map((m) => `<option value="deep_research:${esc(m.id)}">★ ${esc(m.label)} (리서치 전용)</option>`)
+    .join("");
+
+  sel.innerHTML = `
+    <optgroup label="자동 / 로컬 ($0)">
+      <option value="auto:gemini-3.5-flash-lite">Auto (키 있으면 Gemini 3.5 Lite)</option>
+      <option value="ollama:qwen3-vl:2b-instruct">Ollama 로컬 (qwen3-vl:2b-instruct)</option>
+      <option value="heuristic:rule-based-v2">Heuristic ($0 규칙 엔진)</option>
+    </optgroup>
+    <optgroup label="Gemini 모델 선택">
+      ${genOpts}
+    </optgroup>
+    <optgroup label="Deep Research 에이전트">
+      ${drOpts}
+    </optgroup>
+  `;
+  if ([...sel.options].some((o) => o.value === prev)) {
+    sel.value = prev;
+  } else {
+    sel.value = state.env_status?.gemini_key ? "gemini:gemini-3.5-flash-lite" : "auto:gemini-3.5-flash-lite";
+  }
+  if (!sel.dataset.listenerAttached) {
+    sel.dataset.listenerAttached = "1";
+    sel.addEventListener("change", () => {
+      const [mode, ...rest] = sel.value.split(":");
+      const modelId = rest.join(":");
+      sel.dataset.boundValue = sel.value;
+      if (mode === "deep_research") {
+        // Jump straight to Stage 04 Deep Research panel without accidentally firing per-video calls
+        state.selectedGeminiModel = modelId;
+        state.selectedNodeId = "extract";
+        renderDag();
+        renderInspector();
+        const drSel = document.getElementById("selDeepAgent");
+        if (drSel) drSel.value = modelId;
+        toast("Deep Research는 Stage 04 패널에서 선별 상품 단건으로 실행합니다.");
+        return;
+      }
+      state.selectedTaggerMode = mode;
+      state.selectedGeminiModel = modelId;
+      toast(`모델 변경됨: ${mode} (${modelId})`);
+      if (state.selectedNodeId === "extract") renderInspector();
+    });
+  }
+}
+
 async function fetchState() {
   const res = await fetch("/api/state");
   const data = await res.json();
   Object.assign(state, data);
+  populateModelSelector();
   if (state.active_run && state.active_run.status === "completed") {
     const r = state.active_run;
     document.getElementById("runStatusDot").className = "status-dot completed";
@@ -383,7 +503,13 @@ async function triggerRun(mode, extra = {}) {
     const res = await fetch("/api/pipeline/run", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode, capture_mode: captureMode, ...extra }),
+      body: JSON.stringify({
+        mode,
+        capture_mode: captureMode,
+        tagger_mode: state.selectedTaggerMode,
+        gemini_model: state.selectedGeminiModel,
+        ...extra,
+      }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));

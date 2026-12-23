@@ -304,6 +304,7 @@ class WorkflowOrchestrator:
         use_llm_expander: bool = False,
         capture_mode: Optional[str] = None,
         tagger_mode: Optional[str] = None,
+        gemini_model: Optional[str] = None,
         filter_overrides: Optional[dict[str, Any]] = None,
         max_search_queries: int = 3,
         max_capture_items: Optional[int] = None,
@@ -311,6 +312,7 @@ class WorkflowOrchestrator:
         run_id = f"run_{uuid.uuid4().hex[:10]}"
         eff_capture = capture_mode or self.cfg.get("capture", {}).get("default_mode", "yt-dlp")
         eff_tagger = tagger_mode or self.cfg.get("extraction", {}).get("default_tagger", "auto")
+        eff_gemini_model = gemini_model or self.cfg.get("extraction", {}).get("gemini_model", "gemini-3.5-flash-lite")
         eff_queries = (
             user_queries
             if user_queries is not None
@@ -328,6 +330,7 @@ class WorkflowOrchestrator:
             user_queries=eff_queries,
             capture_mode=eff_capture,
             tagger_mode=eff_tagger,
+            gemini_model=eff_gemini_model,
             counts={
                 "queries_generated": 0,
                 "videos_collected": 0,
@@ -357,6 +360,7 @@ class WorkflowOrchestrator:
                 trend_seeds=trend_seeds,
                 include_channels=include_channels,
                 use_llm=use_llm_expander,
+                gemini_model=eff_gemini_model,
             )
             self.store.save_query_plan(plan)
             summary.counts["queries_generated"] = len(plan.queries)
@@ -552,8 +556,10 @@ class WorkflowOrchestrator:
 
             for v in selected:
                 cached_ext = self.store.get_extraction(v.platform, v.item_id, prompt_ver)
-                if cached_ext and (mode == "reanalyze" or cached_ext.extractor_mode != "heuristic_local" or eff_tagger == "auto"):
-                    if cached_ext.extractor_mode == "heuristic_local" and eff_tagger in ("gemini", "ollama"):
+                if cached_ext and eff_tagger in ("gemini", "ollama"):
+                    if cached_ext.extractor_mode != eff_tagger:
+                        cached_ext = None
+                    elif eff_tagger == "gemini" and cached_ext.model_name != eff_gemini_model:
                         cached_ext = None
                 if cached_ext is None:
                     ext = extract_product_and_hooks(
@@ -562,7 +568,7 @@ class WorkflowOrchestrator:
                         frames_root=self.store.frames_root,
                         mode=eff_tagger,
                         prompt_version=prompt_ver,
-                        gemini_model=ext_cfg.get("gemini_model", "gemini-2.5-flash-lite"),
+                        gemini_model=eff_gemini_model,
                         ollama_model=ext_cfg.get("ollama_model", "qwen3-vl:2b-instruct"),
                     )
                     self.store.save_extraction(ext)

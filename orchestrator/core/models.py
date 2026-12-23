@@ -35,7 +35,7 @@ class QueryPlan(BaseModel):
 # ---------------------------------------------------------------------------
 # Stage 1 & 2: Discovery & Viral/Trend Scoring
 # ---------------------------------------------------------------------------
-DiscoveryStream = Literal["channel_feed", "keyword_search", "trend_search", "imported_radar"]
+DiscoveryStream = Literal["channel_feed", "keyword_search", "trend_search", "imported_radar", "muse_import"]
 
 
 class VideoItem(BaseModel):
@@ -220,6 +220,21 @@ class RunSummary(BaseModel):
     user_queries: list[str] = Field(default_factory=list)
     capture_mode: str = "yt-dlp"
     tagger_mode: str = "auto"
+    gemini_model: str = "gemini-3.5-flash-lite"
     counts: dict[str, int] = Field(default_factory=dict)
     costs_usd: dict[str, float] = Field(default_factory=dict)
     error_message: Optional[str] = None
+
+
+class DeepResearchJob(BaseModel):
+    interaction_id: str
+    agent_id: str = "deep-research-preview-04-2026"
+    candidate_key: Optional[str] = None
+    topic: str
+    prompt: str
+    status: str = "in_progress"
+    report_markdown: str = ""
+    estimated_cost_usd: float = 0.35
+    error: Optional[str] = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)

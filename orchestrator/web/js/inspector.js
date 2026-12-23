@@ -123,8 +123,30 @@ export function renderNodeInspector(container, nodeId, state, actions) {
     const items = (state.candidates || []).filter((c) => c.video.platform === plat).slice(0, 12);
     const tokenNotice =
       plat !== "youtube" && !state.env_status?.apify_token
-        ? `<div class="hint-note warn" style="margin-bottom:12px;">현재 <code>APIFY_TOKEN</code>이 설정되지 않아 유료 크레딧 소모 없이($0.00) 안전하게 건너뛴 상태입니다.</div>`
+        ? `<div class="hint-note warn" style="margin-bottom:12px;">현재 <code>APIFY_TOKEN</code>이 설정되지 않아 유료 크레딧 소모 없이($0.00) 건너뛴 상태입니다.</div>`
         : "";
+
+    const musePrompt = `최근 본 인스타 릴스/내 계정 인사이트에서 실물 상품 가능성이 있는 릴스 최대 5개를 아래 JSON 형식으로만 출력해줘.\n{"items":[{"url":"https://www.instagram.com/reel/...","author":"계정명","title":"상품 한줄요약","caption":"원본 캡션","views":10000,"likes":500,"comments":30,"saves":120}]}`;
+    const museBlock =
+      plat === "instagram"
+        ? `
+      <div class="panel-block">
+        <div class="panel-label">Meta Muse (뮤즈앱) 연동 브릿지 <span class="tag tag-ko">API 대체</span></div>
+        <div class="hint-note" style="margin-bottom:8px;">
+          Meta Muse 앱은 외부 서버가 직접 호출하는 API는 없지만, <strong>① MCP 커넥터</strong>(양방향) 또는 <strong>② JSON 붙여넣기</strong>로 바로 연동됩니다.<br/>
+          · MCP 엔드포인트: <code>POST /api/muse/mcp</code> ${state.env_status?.muse_bridge_token ? "(토큰 보호됨)" : "(로컬 테스트 모드)"}<br/>
+          · 외부 접속 시 HTTPS 터널(ngrok / Cloudflare Tunnel) + <code>MUSE_BRIDGE_TOKEN</code> 권장
+        </div>
+        <div class="form-stack">
+          <div class="action-row">
+            <button class="btn btn-ghost btn-sm" id="btnCopyMusePrompt">Muse용 질문 프롬프트 복사</button>
+          </div>
+          <textarea id="inpMuseJson" class="text-input" rows="5" placeholder='{"items":[{"url":"https://www.instagram.com/reel/EXAMPLE123/","author":"creator","title":"자석 케이블 정리함","views":45000,"likes":1800,"comments":65}]}'></textarea>
+          <button class="btn btn-primary btn-sm" id="btnImportMuse">뮤즈 JSON → 인스타 릴스 가져오기</button>
+        </div>
+      </div>`
+        : "";
+
     const listHtml = items.length
       ? items
           .map(
@@ -146,7 +168,16 @@ export function renderNodeInspector(container, nodeId, state, actions) {
           .join("")
       : `<div class="hint-note">아직 이 플랫폼에서 수집된 영상이 없습니다.</div>`;
 
-    container.innerHTML = `${headHtml}${tokenNotice}<div class="panel-block"><div class="panel-label">최근 수집 영상 (${items.length}건)</div>${listHtml}</div>`;
+    container.innerHTML = `${headHtml}${tokenNotice}${museBlock}<div class="panel-block"><div class="panel-label">최근 수집 영상 (${items.length}건)</div>${listHtml}</div>`;
+
+    container.querySelector("#btnCopyMusePrompt")?.addEventListener("click", async () => {
+      await navigator.clipboard.writeText(musePrompt);
+      actions.notify("Meta Muse용 질문 프롬프트를 복사했습니다.");
+    });
+    container.querySelector("#btnImportMuse")?.addEventListener("click", () => {
+      const raw = container.querySelector("#inpMuseJson").value.trim();
+      actions.importMuseJson(raw);
+    });
     return;
   }
 
@@ -235,12 +266,72 @@ export function renderNodeInspector(container, nodeId, state, actions) {
 
   if (nodeId === "extract") {
     const analyzed = (state.candidates || []).filter((c) => c.extraction).slice(0, 12);
+    const jobs = state.research_jobs || [];
+    const activeModelInfo = (state.gemini_models || []).find((m) => m.id === state.selectedGeminiModel);
+    const drModels = (state.gemini_models || []).filter((m) => m.kind === "agent_deep_research");
+    const defaultTopic = analyzed[0]?.extraction?.product_name_ko || analyzed[0]?.video?.title || "자취 주방 정리템";
+
     container.innerHTML = `
       ${headHtml}
       <div class="hint-note" style="margin-bottom:12px;">
-        현재 추출 엔진: <strong>${state.env_status?.gemini_key ? "Gemini API 연동됨" : "Heuristic Local ($0 무료 규칙 엔진)"}</strong> —
-        <code>GEMINI_API_KEY</code> 설정 또는 Ollama 연동 시 VLM 이미지 기반 OCR/상품 추출로 자동 업그레이드됩니다.
+        <strong>Gemini 연동:</strong> ${state.env_status?.gemini_key ? "API 키 연결됨" : "미설정 (Heuristic $0 폴백)"}<br/>
+        <strong>현재 선택 엔진:</strong> <code>${esc(state.selectedTaggerMode)}</code> · <code>${esc(state.selectedGeminiModel)}</code>
+        ${activeModelInfo ? `<br/><span style="color:var(--ink-muted);">${esc(activeModelInfo.note)} (예상 ~$${activeModelInfo.est_cost_usd}/건)</span>` : ""}
       </div>
+
+      <div class="panel-block">
+        <div class="panel-label">Gemini Deep Research (비동기 시장·소싱 실사) <span class="tag tag-warn">Interactions API</span></div>
+        <div class="form-stack">
+          <input type="text" id="inpDeepTopic" class="text-input" value="${esc(defaultTopic)}" placeholder="예: 자동 계량 쌀통 스마트스토어 소싱 분석" />
+          <div class="field-grid">
+            <label>에이전트 선택
+              <select id="selDeepAgent" class="compact-select" style="width:100%;">
+                ${drModels
+                  .map(
+                    (m) =>
+                      `<option value="${esc(m.id)}">${esc(m.label)} (~$${m.est_cost_usd})</option>`
+                  )
+                  .join("")}
+              </select>
+            </label>
+            <div style="display:flex;align-items:flex-end;">
+              <button class="btn btn-primary" id="btnStartDeepResearch" style="width:100%;" ${state.env_status?.gemini_key ? "" : "disabled"}>심층 리서치 실행</button>
+            </div>
+          </div>
+          <div style="font-size:10.5px;color:var(--ink-muted);">
+            Deep Research는 웹검색 80~160회를 자율 실행해 몇 분 소요되며 비용이 높으므로 영상별 자동 실행이 아닌 선별 상품 단건 실행으로 보호됩니다.
+          </div>
+        </div>
+        ${
+          jobs.length
+            ? `<div style="margin-top:10px;">
+                ${jobs
+                  .slice(0, 5)
+                  .map(
+                    (j) => `
+                  <div class="mini-card">
+                    <div class="mini-card-head">
+                      <strong class="mini-title">${esc(j.topic)}</strong>
+                      <span class="tag ${j.status === "completed" ? "tag-ok" : j.status === "failed" ? "tag-risk" : "tag-warn"}">${esc(j.status)}</span>
+                    </div>
+                    <div class="mini-meta">
+                      <span>${esc(j.agent_id)}</span>
+                      <span>~$${Number(j.estimated_cost_usd || 0).toFixed(2)}</span>
+                    </div>
+                    <div class="action-row" style="margin-top:6px;">
+                      ${j.status !== "completed" && j.status !== "failed" && j.status !== "cancelled" ? `<button class="btn btn-ghost btn-sm" data-dr-poll="${esc(j.interaction_id)}">상태 조회</button><button class="btn btn-rose btn-sm" data-dr-cancel="${esc(j.interaction_id)}">취소</button>` : ""}
+                    </div>
+                    ${j.error ? `<div class="hint-note warn" style="margin-top:6px;">${esc(j.error)}</div>` : ""}
+                    ${j.report_markdown ? `<pre class="json-pre" style="max-height:260px;">${esc(j.report_markdown)}</pre>` : ""}
+                  </div>`
+                  )
+                  .join("")}
+              </div>`
+            : ""
+        }
+      </div>
+
+      <div class="panel-label">추출된 상품·키워드 (${analyzed.length}건)</div>
       ${
         analyzed.length
           ? analyzed
@@ -253,8 +344,8 @@ export function renderNodeInspector(container, nodeId, state, actions) {
                   <span class="tag ${e.is_physical_product ? "tag-ok" : ""}">${e.is_physical_product ? "실물 상품" : "비실물"}</span>
                 </div>
                 <div class="mini-meta">
+                  <span>모델: ${esc(e.model_name)}</span>
                   <span>훅: ${esc(e.hook_type)}</span>
-                  <span>페이싱: ${esc(e.pacing)}</span>
                   <span>2030 적합: ${e.target_fit_2030}/5</span>
                   ${riskBadgeHtml(e)}
                 </div>
@@ -274,6 +365,19 @@ export function renderNodeInspector(container, nodeId, state, actions) {
           : `<div class="hint-note">추출 결과가 아직 없습니다.</div>`
       }
     `;
+
+    container.querySelector("#btnStartDeepResearch")?.addEventListener("click", () => {
+      const topic = container.querySelector("#inpDeepTopic").value.trim();
+      const agentId = container.querySelector("#selDeepAgent").value;
+      if (!topic) return;
+      actions.startDeepResearch(topic, agentId);
+    });
+    container.querySelectorAll("[data-dr-poll]").forEach((btn) => {
+      btn.addEventListener("click", () => actions.pollDeepResearch(btn.getAttribute("data-dr-poll")));
+    });
+    container.querySelectorAll("[data-dr-cancel]").forEach((btn) => {
+      btn.addEventListener("click", () => actions.cancelDeepResearch(btn.getAttribute("data-dr-cancel")));
+    });
     return;
   }
 

@@ -111,6 +111,7 @@ def augment_queries(
     include_channels: bool = True,
     use_llm: bool = False,
     max_per_seed: int = 4,
+    gemini_model: str = "gemini-3.5-flash-lite",
 ) -> QueryPlan:
     """
     Expands user text seeds and trend presets into structured multilingual,
@@ -270,8 +271,12 @@ def augment_queries(
                 f"{cleaned_user}\n"
                 "Return up to 4 Korean shopping/review queries, 4 English viral gadget queries, and 4 hashtags."
             )
+            from core.gemini_models import estimate_call_cost, is_deep_research_agent
+
+            expand_model = "gemini-3.5-flash-lite" if is_deep_research_agent(gemini_model) else gemini_model
+            est_cost = round(estimate_call_cost(expand_model), 6)
             resp = client.models.generate_content(
-                model="gemini-2.5-flash-lite",
+                model=expand_model,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
@@ -288,7 +293,7 @@ def augment_queries(
                         language="ko",
                         strategy="llm_expanded",
                         parent_seed=cleaned_user[0],
-                        expected_cost_usd=0.0001,
+                        expected_cost_usd=est_cost,
                     )
                 )
             for eq in batch.en_queries[:4]:

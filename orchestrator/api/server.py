@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -135,6 +135,7 @@ class QueryAugmentRequest(BaseModel):
     user_queries: list[str]
     include_channels: bool = True
     use_llm: bool = False
+    gemini_model: Optional[str] = None
 
 
 class RunPipelineRequest(BaseModel):
@@ -144,6 +145,7 @@ class RunPipelineRequest(BaseModel):
     use_llm_expander: bool = False
     capture_mode: str = "yt-dlp"
     tagger_mode: str = "auto"
+    gemini_model: Optional[str] = None
     max_search_queries: int = 3
     max_capture_items: int = 6
     min_views: Optional[int] = None
@@ -154,6 +156,30 @@ class RunPipelineRequest(BaseModel):
 class DecisionRequest(BaseModel):
     decision: ReviewDecision
     note: str = ""
+
+
+class DeepResearchRequest(BaseModel):
+    topic: str
+    prompt: Optional[str] = None
+    agent_id: str = "deep-research-preview-04-2026"
+    candidate_key: Optional[str] = None
+
+
+class MuseReelItem(BaseModel):
+    url: str
+    author: str = ""
+    title: str = ""
+    caption: str = ""
+    views: int = 0
+    likes: int = 0
+    comments: int = 0
+    saves: int = 0
+    posted_at: str = ""
+    matched_query: str = "muse_app"
+
+
+class MuseImportRequest(BaseModel):
+    items: list[MuseReelItem]
 
 
 @app.get("/")
@@ -168,15 +194,19 @@ def favicon():
 
 @app.get("/api/state")
 def get_state():
+    from core.gemini_models import GEMINI_MODELS
+
     candidates = store.list_candidates()
     drafts = store.list_store_drafts()
     latest_plan = store.get_latest_query_plan()
     today_cost = store.get_today_cost()
     runs = store.list_runs(limit=10)
+    research_jobs = store.list_research_jobs(limit=15)
     env_status = {
         "mongodb_connected": store.backend == "mongodb",
         "gemini_key": bool(os.getenv("GEMINI_API_KEY")),
         "apify_token": bool(os.getenv("APIFY_TOKEN")),
+        "muse_bridge_token": bool(os.getenv("MUSE_BRIDGE_TOKEN")),
         "naver_search_api": bool(os.getenv("NAVER_CLIENT_ID") and os.getenv("NAVER_CLIENT_SECRET")),
         "shopify_api": bool(os.getenv("SHOPIFY_STORE_DOMAIN") and os.getenv("SHOPIFY_ACCESS_TOKEN")),
         "smartstore_api": bool(os.getenv("NAVER_COMMERCE_CLIENT_ID") and os.getenv("NAVER_COMMERCE_CLIENT_SECRET")),
@@ -185,6 +215,7 @@ def get_state():
         "project": cfg.get("project", {}),
         "storage_backend": store.backend,
         "env_status": env_status,
+        "gemini_models": GEMINI_MODELS,
         "workflow_config": {
             "default_user_queries": cfg.get("discovery", {}).get("default_user_queries", []),
             "trend_queries": cfg.get("discovery", {}).get("trend_queries", []),
@@ -201,6 +232,7 @@ def get_state():
         "latest_query_plan": latest_plan.model_dump() if latest_plan else None,
         "candidates": [c.model_dump() for c in candidates],
         "drafts": [d.model_dump() for d in drafts],
+        "research_jobs": [j.model_dump() for j in research_jobs],
         "cost_today": today_cost,
         "runs": [r.model_dump() for r in runs],
         "logs": orchestrator.logs[-60:],
@@ -210,11 +242,13 @@ def get_state():
 @app.post("/api/queries/augment")
 def preview_query_augmentation(req: QueryAugmentRequest):
     trend_seeds = list(cfg.get("discovery", {}).get("trend_queries", []))
+    model_id = req.gemini_model or cfg.get("extraction", {}).get("gemini_model", "gemini-3.5-flash-lite")
     plan = augment_queries(
         user_inputs=req.user_queries,
         trend_seeds=trend_seeds,
         include_channels=req.include_channels,
         use_llm=req.use_llm,
+        gemini_model=model_id,
     )
     store.save_query_plan(plan)
     return plan.model_dump()
@@ -242,6 +276,7 @@ def trigger_pipeline(req: RunPipelineRequest):
                 use_llm_expander=req.use_llm_expander,
                 capture_mode=req.capture_mode,
                 tagger_mode=req.tagger_mode,
+                gemini_model=req.gemini_model,
                 filter_overrides=filter_overrides,
                 max_search_queries=req.max_search_queries,
                 max_capture_items=req.max_capture_items,
@@ -250,7 +285,7 @@ def trigger_pipeline(req: RunPipelineRequest):
             _run_lock.release()
 
     threading.Thread(target=_worker, daemon=True).start()
-    return {"accepted": True, "mode": req.mode}
+    return {"accepted": True, "mode": req.mode, "gemini_model": req.gemini_model}
 
 
 @app.post("/api/candidates/{candidate_key}/decision")
@@ -284,6 +319,265 @@ def create_drafts_for_candidate(candidate_key: str):
 @app.get("/api/drafts")
 def list_drafts(store_filter: Optional[str] = Query(None, alias="store")):
     return {"drafts": [d.model_dump() for d in store.list_store_drafts(store=store_filter)]}
+
+
+# ---------------------------------------------------------------------------
+# Gemini Deep Research Agent (Interactions API, async background jobs)
+# ---------------------------------------------------------------------------
+@app.get("/api/research/deep")
+def list_deep_research_jobs():
+    return {"jobs": [j.model_dump() for j in store.list_research_jobs(limit=20)]}
+
+
+@app.post("/api/research/deep")
+def launch_deep_research(req: DeepResearchRequest):
+    from core.gemini_models import start_deep_research
+    from core.models import DeepResearchJob
+
+    prompt = req.prompt or (
+        f"당신은 한국 스마트스토어·Shopify 이커머스 소싱 리서치 전문가입니다.\n"
+        f"주제/상품: '{req.topic}'\n"
+        "아래 항목을 출처와 함께 한국어 마크다운 리포트로 조사해 주세요:\n"
+        "1. 해외(미국/틱톡/아마존) 바이럴 수요와 유행 배경\n"
+        "2. 한국 스마트스토어·쿠팡 국내 진입 포화도 및 주요 경쟁 가격대\n"
+        "3. 1688/알리익스프레스 도매 추정 원가와 25~30% 마진 확보 가능성\n"
+        "4. KC인증 / 식약처 / 지식재산권(디자인·상표) 리스크 체크리스트\n"
+        "5. 최종 소싱 추천 여부(추천/보류/제외)와 핵심 검색 키워드 5개"
+    )
+    try:
+        started = start_deep_research(prompt=prompt, agent_id=req.agent_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Deep Research 호출 실패: {exc}") from exc
+
+    job = DeepResearchJob(
+        interaction_id=started["interaction_id"],
+        agent_id=started["agent_id"],
+        candidate_key=req.candidate_key,
+        topic=req.topic,
+        prompt=prompt,
+        status=started["status"],
+        estimated_cost_usd=started["estimated_cost_usd"],
+    )
+    store.save_research_job(job)
+    store.record_cost(llm_calls=1, cost_usd=job.estimated_cost_usd, category="deep_research")
+    orchestrator._log("extract", "info", f"Deep Research 시작 ({job.agent_id}): {job.topic}")
+    return job.model_dump()
+
+
+@app.get("/api/research/deep/{interaction_id}")
+def poll_deep_research_job(interaction_id: str):
+    from core.gemini_models import poll_deep_research
+    from core.models import utc_now_iso
+
+    job = store.get_research_job(interaction_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="리서치 작업을 찾을 수 없습니다.")
+    if job.status in ("completed", "failed", "cancelled"):
+        return job.model_dump()
+
+    try:
+        res = poll_deep_research(interaction_id)
+        job.status = res["status"]
+        if res["report_markdown"]:
+            job.report_markdown = res["report_markdown"]
+        if res["error"]:
+            job.error = res["error"]
+        job.updated_at = utc_now_iso()
+        store.save_research_job(job)
+        if job.status == "completed":
+            orchestrator._log("extract", "info", f"Deep Research 완료: {job.topic}")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"상태 조회 실패: {exc}") from exc
+    return job.model_dump()
+
+
+@app.post("/api/research/deep/{interaction_id}/cancel")
+def cancel_deep_research_job(interaction_id: str):
+    from core.gemini_models import cancel_deep_research
+    from core.models import utc_now_iso
+
+    job = store.get_research_job(interaction_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="리서치 작업을 찾을 수 없습니다.")
+    try:
+        res = cancel_deep_research(interaction_id)
+        job.status = res["status"]
+        job.updated_at = utc_now_iso()
+        store.save_research_job(job)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"취소 실패: {exc}") from exc
+    return job.model_dump()
+
+
+# ---------------------------------------------------------------------------
+# Meta Muse (뮤즈앱) Instagram Bridge: JSON Import + Lightweight MCP Endpoint
+# ---------------------------------------------------------------------------
+def _ingest_muse_items(items: list[MuseReelItem]) -> dict[str, Any]:
+    import hashlib
+    import re
+    from datetime import datetime
+    from core.models import VideoItem
+
+    imported = 0
+    updated = 0
+    ingested_ids: list[str] = []
+    for raw in items:
+        url = raw.url.strip()
+        if not url:
+            continue
+        m = re.search(r"/(?:reel|reels|p)/([A-Za-z0-9_-]+)", url)
+        item_id = m.group(1) if m else hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
+        upload_ts = 0
+        if raw.posted_at:
+            try:
+                upload_ts = int(datetime.fromisoformat(raw.posted_at.replace("Z", "+00:00")).timestamp())
+            except ValueError:
+                upload_ts = 0
+
+        embed_url = f"https://www.instagram.com/reel/{item_id}/embed" if m else ""
+        title_txt = (raw.title or raw.caption or item_id).strip()[:160]
+        video = VideoItem(
+            platform="instagram",
+            item_id=item_id,
+            url=url,
+            embed_url=embed_url,
+            author=(raw.author or "instagram_muse").lstrip("@"),
+            title=title_txt,
+            description=(raw.caption or raw.title or "")[:600],
+            views=max(int(raw.views or 0), 0),
+            likes=max(int(raw.likes or 0), 0),
+            comments=max(int(raw.comments or 0) + int(raw.saves or 0), 0),
+            upload_ts=upload_ts,
+            stream="muse_import",
+            matched_query=raw.matched_query or "muse_app",
+        )
+        if store.upsert_video(video):
+            imported += 1
+        else:
+            updated += 1
+        ingested_ids.append(item_id)
+
+    _hydrate_dag_from_store()
+    orchestrator._log(
+        "collect_ig",
+        "info",
+        f"Meta Muse 인스타 릴스 유입 완료: 신규 {imported}건, 갱신 {updated}건",
+    )
+    return {"imported": imported, "updated": updated, "item_ids": ingested_ids}
+
+
+@app.post("/api/instagram/import")
+def import_instagram_from_muse(req: MuseImportRequest):
+    return _ingest_muse_items(req.items)
+
+
+@app.post("/api/muse/mcp")
+async def muse_mcp_endpoint(request: Request):
+    """
+    Minimal MCP (JSON-RPC 2.0) server endpoint for connecting TrendFlow to Meta Muse
+    (Settings > Connectors). Requires MUSE_BRIDGE_TOKEN if configured.
+    """
+    expected_token = os.getenv("MUSE_BRIDGE_TOKEN")
+    if expected_token:
+        auth = request.headers.get("authorization", "")
+        if auth != f"Bearer {expected_token}":
+            raise HTTPException(status_code=401, detail="Invalid MUSE_BRIDGE_TOKEN")
+
+    body = await request.json()
+    rpc_id = body.get("id")
+    method = body.get("method", "")
+    params = body.get("params") or {}
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "serverInfo": {"name": "trendflow-sourcing-studio", "version": "1.0.0"},
+                "capabilities": {"tools": {}},
+            },
+        }
+    if method == "tools/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "ingest_instagram_reels",
+                        "description": "Import Instagram Reels discovered by Meta Muse into TrendFlow Sourcing Studio.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "items": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "url": {"type": "string"},
+                                            "author": {"type": "string"},
+                                            "title": {"type": "string"},
+                                            "caption": {"type": "string"},
+                                            "views": {"type": "integer"},
+                                            "likes": {"type": "integer"},
+                                            "comments": {"type": "integer"},
+                                            "saves": {"type": "integer"},
+                                            "posted_at": {"type": "string"},
+                                        },
+                                        "required": ["url"],
+                                    },
+                                }
+                            },
+                            "required": ["items"],
+                        },
+                    },
+                    {
+                        "name": "get_sourcing_candidates",
+                        "description": "List top sourcing product candidates currently in TrendFlow Studio.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"limit": {"type": "integer", "default": 10}},
+                        },
+                    },
+                ]
+            },
+        }
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name == "ingest_instagram_reels":
+            parsed = [MuseReelItem(**x) for x in (args.get("items") or [])]
+            res = _ingest_muse_items(parsed)
+            return {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]},
+            }
+        if name == "get_sourcing_candidates":
+            limit = int(args.get("limit", 10))
+            cands = store.list_candidates()[:limit]
+            summary = [
+                {
+                    "key": c.candidate_key,
+                    "title": c.video.title,
+                    "url": c.video.url,
+                    "views": c.video.views,
+                    "decision": c.decision,
+                    "product_ko": c.extraction.product_name_ko if c.extraction else "",
+                }
+                for c in cands
+            ]
+            return {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {"content": [{"type": "text", "text": json.dumps(summary, ensure_ascii=False)}]},
+            }
+        return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}
+
+    return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": f"Unsupported method: {method}"}}
 
 
 @app.get("/api/stream")

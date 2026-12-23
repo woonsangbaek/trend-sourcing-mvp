@@ -178,16 +178,21 @@ def extract_product_and_hooks(
     frames_root: Path,
     mode: str = "auto",
     prompt_version: str = "v2.0",
-    gemini_model: str = "gemini-2.5-flash-lite",
+    gemini_model: str = "gemini-3.5-flash-lite",
     ollama_model: str = "qwen3-vl:2b-instruct",
 ) -> ExtractionResult:
     """
     Runs VLM/LLM extraction (`gemini` or `ollama`) when explicitly configured & available,
     otherwise uses zero-cost multilingual heuristic extraction clearly tagged as `heuristic_local`.
     """
+    from core.gemini_models import estimate_call_cost, is_deep_research_agent
+
     effective_mode = mode
     if effective_mode == "auto":
         effective_mode = "gemini" if os.getenv("GEMINI_API_KEY") else "heuristic"
+
+    # Deep Research agents run asynchronously via the Interactions API; never call them per-video synchronously.
+    safe_gemini_model = "gemini-3.5-flash-lite" if is_deep_research_agent(gemini_model) else gemini_model
 
     prompt = (
         f"You are a Korean SmartStore & Shopify product sourcing analyst.\n"
@@ -212,7 +217,7 @@ def extract_product_and_hooks(
                     if fpath.exists():
                         parts.append(types.Part.from_bytes(data=fpath.read_bytes(), mime_type="image/jpeg"))
             resp = client.models.generate_content(
-                model=gemini_model,
+                model=safe_gemini_model,
                 contents=parts,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
@@ -227,7 +232,7 @@ def extract_product_and_hooks(
                 item_id=video.item_id,
                 prompt_version=prompt_version,
                 extractor_mode="gemini",
-                model_name=gemini_model,
+                model_name=safe_gemini_model,
                 is_physical_product=parsed.is_physical_product,
                 product_confidence=parsed.product_confidence,
                 product_name_ko=parsed.product_name_ko,
@@ -249,10 +254,10 @@ def extract_product_and_hooks(
                     level=level,
                     reasons=parsed.risk_reasons,
                 ),
-                estimated_cost_usd=0.0004,
+                estimated_cost_usd=estimate_call_cost(safe_gemini_model),
             )
         except Exception as exc:
-            logger.warning("[extract:gemini] Failed for %s; falling back to heuristic: %s", video.item_id, exc)
+            logger.warning("[extract:gemini] Failed for %s (%s); falling back to heuristic: %s", video.item_id, safe_gemini_model, exc)
 
     if effective_mode == "ollama":
         try:
