@@ -111,7 +111,7 @@ export class Dag3DRenderer {
     this.scene.fog = new THREE.Fog("#f1f4f8", 34, 72);
 
     this.camera = new THREE.PerspectiveCamera(36, w / h, 0.1, 140);
-    this.camera.position.set(0, 11.2, 27.5);
+    this.camera.position.set(0, 13.8, 28.5);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
     this.renderer.setSize(w, h);
@@ -203,8 +203,8 @@ export class Dag3DRenderer {
 
   resetCamera() {
     if (!this.initialized) return;
-    this.camera.position.set(0, 11.2, 27.5);
-    this.controls.target.set(0, 0.3, 0);
+    this.camera.position.set(0, 13.8, 28.5);
+    this.controls.target.set(0, 0.2, 0);
     this.controls.update();
   }
 
@@ -212,7 +212,7 @@ export class Dag3DRenderer {
     // Map stage 0..6 evenly across X axis, z from DAG spec
     const x = (node.stage - 3) * 3.1;
     const y = node.id === "query_hub" || node.id === "viral_filter" || node.id === "capture" || node.id === "extract" || node.id === "market_match" ? 0.4 : 0.2;
-    const z = Number(node.z || 0) * 1.15;
+    const z = Number(node.z || 0) * 1.45;
     return new THREE.Vector3(x, y, z);
   }
 

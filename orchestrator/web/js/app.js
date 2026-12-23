@@ -1,6 +1,6 @@
 import { Dag2DRenderer } from "./dag2d.js";
 import { Dag3DRenderer } from "./dag3d.js";
-import { bindLightboxClicks, esc, renderFrameStrip, renderNodeInspector } from "./inspector.js";
+import { bindLightboxClicks, esc, intentBadgesHtml, renderFrameStrip, renderNodeInspector } from "./inspector.js";
 
 const state = {
   dag: { nodes: [], edges: [] },
@@ -11,10 +11,12 @@ const state = {
   workflow_config: {},
   latest_query_plan: null,
   gemini_models: [],
+  commerce_launchpad: [],
+  datalabResult: null,
   research_jobs: [],
   runs: [],
   logs: [],
-  selectedNodeId: "capture",
+  selectedNodeId: "viral_filter",
   selectedTaggerMode: "auto",
   selectedGeminiModel: "gemini-3.5-flash-lite",
   canvasMode: "2d",
@@ -121,6 +123,39 @@ const inspectorActions = {
     toast(`인스타 릴스 가져오기 완료 (신규 ${data.imported}건 / 갱신 ${data.updated}건)`);
     await fetchState();
   },
+  async importCommerceJson(rawText) {
+    if (!rawText) return toast("가져올 커머스 상품 JSON을 붙여넣어 주세요.");
+    let parsed;
+    try {
+      const obj = JSON.parse(rawText);
+      parsed = Array.isArray(obj) ? { items: obj } : obj;
+    } catch {
+      return toast("JSON 형식이 올바르지 않습니다.");
+    }
+    const res = await fetch("/api/commerce/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(parsed),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return toast(err.detail || "커머스 상품 가져오기 실패");
+    }
+    const data = await res.json();
+    toast(`커머스 시그널 유입 완료 (신규 ${data.imported}건 / 갱신 ${data.updated}건)`);
+    await fetchState();
+  },
+  async loadDatalab() {
+    const res = await fetch("/api/commerce/datalab?ages=20,30,40");
+    if (!res.ok) return toast("Naver DataLab 조회 실패");
+    state.datalabResult = await res.json();
+    toast(
+      state.datalabResult.status === "ok"
+        ? "네이버 DataLab 클릭 지수 조회 완료"
+        : "DataLab API 키 미설정 (무료 발급 후 .env 설정 가능)"
+    );
+    renderInspector();
+  },
   async startDeepResearch(topic, agentId) {
     const res = await fetch("/api/research/deep", {
       method: "POST",
@@ -176,9 +211,12 @@ function renderCandidates() {
   const f = state.candidateFilter;
 
   const list = state.candidates.filter((c) => {
+    if (f === "intent" && !(c.video.passed_filter && !c.video.agency_blocked)) return false;
     if (f === "captured" && !(c.capture && c.capture.frames?.length)) return false;
     if (f === "physical" && !(c.extraction && c.extraction.is_physical_product)) return false;
+    if (f === "commerce" && c.video.platform !== "commerce") return false;
     if (f === "search" && !["keyword_search", "trend_search"].includes(c.video.stream)) return false;
+    if (f === "blocked" && !c.video.agency_blocked) return false;
     if (f === "approved" && c.decision !== "approved") return false;
     if (q) {
       const hay = `${c.video.title} ${c.video.author} ${c.video.matched_query} ${(c.extraction?.keywords_ko || []).join(" ")} ${(c.extraction?.keywords_en || []).join(" ")}`.toLowerCase();
@@ -199,33 +237,56 @@ function renderCandidates() {
       const m = c.market;
       const decLabel = { pending: "검토 대기", approved: "승인됨", hold: "보류", rejected: "탈락" }[c.decision] || c.decision;
       const decCls = c.decision === "approved" ? "tag-ok" : c.decision === "hold" ? "tag-warn" : c.decision === "rejected" ? "tag-risk" : "";
+      const isCommerce = v.platform === "commerce";
       return `
         <article class="cand-card">
           <div class="cand-header">
             <div>
               <div class="mini-meta" style="margin-bottom:4px;">
-                <span class="tag">${esc(v.platform.toUpperCase())}</span>
-                <span class="tag ${["keyword_search", "trend_search"].includes(v.stream) ? "tag-ko" : ""}">${esc(v.stream)}</span>
+                <span class="tag ${isCommerce ? "tag-ok" : ""}">${esc(v.platform.toUpperCase())}</span>
+                <span class="tag ${["keyword_search", "trend_search", "commerce_import"].includes(v.stream) ? "tag-ko" : ""}">${esc(v.stream)}</span>
                 <span class="tag ${decCls}">${esc(decLabel)}</span>
               </div>
               <a class="cand-title" href="${esc(v.url)}" target="_blank" rel="noopener">${esc(v.title || v.item_id)} ↗</a>
               <div class="mini-meta" style="margin-top:3px;">
                 <span>@${esc(v.author)}</span>
-                <span>조회 ${Number(v.views || 0).toLocaleString()}</span>
-                <span>${Math.round(v.velocity_per_hr || 0).toLocaleString()}/h</span>
-                <span>${Number(v.outlier_ratio || 0).toFixed(2)}x</span>
-                <span>참여 ${(Number(v.engagement_rate || 0) * 100).toFixed(2)}%</span>
+                ${v.channel_subs > 0 ? `<span>구독 ${Number(v.channel_subs).toLocaleString()}</span>` : ""}
+                ${!isCommerce ? `<span>조회 ${Number(v.views || 0).toLocaleString()}</span>` : ""}
+                ${!isCommerce ? `<span>${Math.round(v.velocity_per_hr || 0).toLocaleString()}/h</span>` : ""}
+                ${!isCommerce ? `<span>참여 ${(Number(v.engagement_rate || 0) * 100).toFixed(2)}%</span>` : ""}
+              </div>
+              <div class="tag-row" style="margin-top:5px;">
+                ${intentBadgesHtml(v)}
               </div>
             </div>
           </div>
 
           ${
-            v.embed_url
-              ? `<div class="embed-wrap"><iframe src="${esc(v.embed_url)}" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen loading="lazy"></iframe></div>`
-              : `<a class="btn btn-ghost btn-sm" href="${esc(v.url)}" target="_blank" rel="noopener">원본 페이지에서 재생 ↗</a>`
+            isCommerce
+              ? `<div class="hint-note" style="font-size:11.5px;">커머스 시그널 직수집 항목 (${esc(v.author)}) — ${esc(v.description)}</div>`
+              : v.embed_url
+                ? `<div class="embed-wrap"><iframe src="${esc(v.embed_url)}" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen loading="lazy"></iframe></div>`
+                : `<a class="btn btn-ghost btn-sm" href="${esc(v.url)}" target="_blank" rel="noopener">원본 페이지에서 재생 ↗</a>`
           }
 
-          ${c.capture?.frames?.length ? renderFrameStrip(c.capture, openLightbox) : `<div class="hint-note">캡처 프레임 없음 (상위 필터 통과 시 자동 추출)</div>`}
+          ${
+            isCommerce
+              ? ""
+              : c.capture?.frames?.length
+                ? renderFrameStrip(c.capture, openLightbox)
+                : `<div class="hint-note">${v.agency_blocked ? "대형 채널/기획사 차단 항목 (캡처 생략)" : "캡처 프레임 없음 (상위 필터 통과 시 자동 추출)"}</div>`
+          }
+
+          ${
+            v.commerce_links?.length
+              ? `<div style="font-size:11px;color:var(--ink-secondary);">구매/프로필 링크: ${v.commerce_links.map((u) => `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(u.slice(0, 46))} ↗</a>`).join(" · ")}</div>`
+              : ""
+          }
+          ${
+            v.buyer_comment_samples?.length
+              ? `<div class="hint-note" style="font-size:11px;"><strong>구매 의도 댓글:</strong> ${v.buyer_comment_samples.slice(0, 2).map(esc).join(" / ")}</div>`
+              : ""
+          }
 
           ${
             e

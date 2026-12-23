@@ -35,11 +35,19 @@ class QueryPlan(BaseModel):
 # ---------------------------------------------------------------------------
 # Stage 1 & 2: Discovery & Viral/Trend Scoring
 # ---------------------------------------------------------------------------
-DiscoveryStream = Literal["channel_feed", "keyword_search", "trend_search", "imported_radar", "muse_import"]
+DiscoveryStream = Literal[
+    "channel_feed",
+    "keyword_search",
+    "trend_search",
+    "imported_radar",
+    "muse_import",
+    "commerce_import",
+    "naver_datalab",
+]
 
 
 class VideoItem(BaseModel):
-    platform: Literal["youtube", "instagram", "tiktok"]
+    platform: Literal["youtube", "instagram", "tiktok", "commerce"]
     item_id: str
     url: str
     embed_url: str = ""
@@ -49,17 +57,27 @@ class VideoItem(BaseModel):
     views: int = 0
     likes: int = 0
     comments: int = 0
+    channel_subs: int = 0
     upload_ts: int = 0
     duration_sec: float = 0.0
     thumbnail_url: str = ""
     stream: DiscoveryStream = "channel_feed"
     matched_query: str = ""
-    # Computed in Stage 2
+    # Computed in Stage 2 (Purchase-Intent Sourcing Scorer)
     age_hours: float = 0.0
     velocity_per_hr: float = 0.0
     outlier_ratio: float = 0.0
+    views_to_subs_ratio: float = 0.0
     engagement_rate: float = 0.0
     trend_score: float = 0.0
+    purchase_intent_score: float = 0.0
+    has_commerce_link: bool = False
+    commerce_links: list[str] = Field(default_factory=list)
+    buyer_comment_hits: int = 0
+    buyer_comment_samples: list[str] = Field(default_factory=list)
+    ai_slop_warning: bool = False
+    agency_blocked: bool = False
+    age_cohort_tags: list[str] = Field(default_factory=list)
     passed_filter: bool = False
     filter_reason: str = ""
     first_seen_at: str = Field(default_factory=utc_now_iso)

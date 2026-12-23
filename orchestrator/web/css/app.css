@@ -316,7 +316,7 @@ html, body {
 .dag2d-world {
   position: relative;
   width: 1840px;
-  height: 480px;
+  height: 540px;
   flex-shrink: 0;
   transform-origin: left center;
 }
@@ -324,7 +324,7 @@ html, body {
   position: absolute;
   inset: 0;
   width: 1840px;
-  height: 480px;
+  height: 540px;
   pointer-events: none;
   overflow: visible;
 }

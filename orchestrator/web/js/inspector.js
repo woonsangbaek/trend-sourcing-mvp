@@ -18,6 +18,33 @@ function riskBadgeHtml(ext) {
   return `<span class="tag tag-ok">저위험</span>`;
 }
 
+export function intentBadgesHtml(v) {
+  if (!v) return "";
+  const tags = [];
+  if (v.agency_blocked) {
+    tags.push(`<span class="tag tag-risk">기획사차단</span>`);
+  } else if (Number(v.purchase_intent_score || 0) > 0) {
+    const cls = v.purchase_intent_score >= 55 ? "tag-ok" : v.purchase_intent_score >= 28 ? "tag-ko" : "";
+    tags.push(`<span class="tag ${cls}">구매의도 ${Number(v.purchase_intent_score).toFixed(0)}점</span>`);
+  }
+  if (Number(v.views_to_subs_ratio || 0) >= 3) {
+    tags.push(`<span class="tag tag-ok">구독자대비 ${Math.round(v.views_to_subs_ratio).toLocaleString("ko-KR")}배</span>`);
+  }
+  if (v.has_commerce_link) {
+    tags.push(`<span class="tag tag-ko">구매링크</span>`);
+  }
+  if (Number(v.buyer_comment_hits || 0) > 0) {
+    tags.push(`<span class="tag tag-ko">댓글질문 ${v.buyer_comment_hits}</span>`);
+  }
+  if (v.ai_slop_warning) {
+    tags.push(`<span class="tag tag-warn">AI영상주의</span>`);
+  }
+  for (const age of (v.age_cohort_tags || []).slice(0, 3)) {
+    tags.push(`<span class="tag tag-en">${esc(age)}</span>`);
+  }
+  return tags.join("");
+}
+
 export function renderFrameStrip(capture, onOpenLightbox) {
   if (!capture || !capture.frames || capture.frames.length === 0) {
     return `<div class="hint-note">추출된 키프레임이 아직 없습니다. <strong>실시간 실행</strong> 또는 <strong>재분석</strong>을 돌려보세요.</div>`;
@@ -158,11 +185,14 @@ export function renderNodeInspector(container, nodeId, state, actions) {
             </div>
             <div class="mini-meta">
               <span>@${esc(c.video.author)}</span>
+              ${c.video.channel_subs > 0 ? `<span>구독 ${fmtNum(c.video.channel_subs)}</span>` : ""}
               <span>조회 ${fmtNum(c.video.views)}</span>
               <span>${fmtNum(Math.round(c.video.velocity_per_hr))}/h</span>
-              <span>${c.video.outlier_ratio.toFixed(2)}x</span>
             </div>
-            ${c.video.matched_query ? `<div class="tag-row"><span class="tag tag-ko">쿼리: ${esc(c.video.matched_query)}</span></div>` : ""}
+            <div class="tag-row">
+              ${intentBadgesHtml(c.video)}
+              ${c.video.matched_query ? `<span class="tag">쿼리: ${esc(c.video.matched_query)}</span>` : ""}
+            </div>
           </div>`
           )
           .join("")
@@ -181,39 +211,139 @@ export function renderNodeInspector(container, nodeId, state, actions) {
     return;
   }
 
-  if (nodeId === "viral_filter") {
-    const fcfg = state.workflow_config?.filter || {};
-    const top = (state.candidates || []).slice(0, 12);
+  if (nodeId === "collect_commerce") {
+    const launchpad = state.commerce_launchpad || [];
+    const comItems = (state.candidates || []).filter((c) => c.video.platform === "commerce").slice(0, 12);
+    const dl = state.datalabResult;
+    const dlHtml = dl
+      ? dl.status === "ok"
+        ? `<div class="mini-card" style="margin-top:8px;">
+            <div class="mini-card-head"><strong class="mini-title">네이버 DataLab (20·30·40대)</strong><span class="tag tag-ok">연동됨</span></div>
+            <table class="query-table"><thead><tr><th>카테고리</th><th>최근 지수</th><th>전주 대비</th></tr></thead><tbody>
+              ${(dl.results || [])
+                .map(
+                  (r) =>
+                    `<tr><td>${esc(r.category)}</td><td>${r.latest_ratio}</td><td><span class="tag ${r.wow_change_pct >= 0 ? "tag-ok" : "tag-warn"}">${r.wow_change_pct >= 0 ? "+" : ""}${r.wow_change_pct}%</span></td></tr>`
+                )
+                .join("")}
+            </tbody></table>
+          </div>`
+        : `<div class="hint-note warn" style="margin-top:8px;">${esc(dl.message || dl.status)}</div>`
+      : "";
+
+    const launchHtml = launchpad
+      .map(
+        (s) => `
+        <div class="mini-card">
+          <div class="mini-card-head">
+            <a class="mini-title" href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.name)} ↗</a>
+            <span class="tag tag-ko">${esc(s.layer)}</span>
+          </div>
+          <div style="font-size:11px;color:var(--ink-secondary);margin-top:3px;">${esc(s.signal)}</div>
+          <div class="tag-row">${(s.cohorts || []).map((a) => `<span class="tag tag-en">${esc(a)}</span>`).join("")}</div>
+        </div>`
+      )
+      .join("");
+
+    const importedHtml = comItems.length
+      ? comItems
+          .map(
+            (c) => `
+          <div class="mini-card">
+            <div class="mini-card-head">
+              <a class="mini-title" href="${esc(c.video.url)}" target="_blank" rel="noopener">${esc(c.video.title)} ↗</a>
+              <span class="tag tag-ok">${esc(c.video.author)}</span>
+            </div>
+            <div style="font-size:11px;color:var(--ink-secondary);margin-top:2px;">${esc(c.video.description)}</div>
+            <div class="tag-row">${intentBadgesHtml(c.video)}</div>
+          </div>`
+          )
+          .join("")
+      : `<div class="hint-note">아직 붙여넣은 커머스 시그널 상품이 없습니다. 아래 런치패드에서 발견한 아이템을 JSON으로 바로 등록하세요.</div>`;
+
     container.innerHTML = `
       ${headHtml}
       <div class="panel-block">
-        <div class="panel-label">필터 기준 조정 (재크롤링 없이 $0 재실행)</div>
+        <div class="panel-label">공식 쇼핑 클릭 지수 <span class="tag">${state.env_status?.naver_search_api ? "API 설정됨" : "미설정"}</span></div>
+        <div class="action-row">
+          <button class="btn btn-secondary btn-sm" id="btnLoadDatalab">Naver DataLab 20·30·40대 클릭 지수 조회</button>
+        </div>
+        ${dlHtml}
+      </div>
+      <div class="panel-block">
+        <div class="panel-label">커머스 상품 JSON 가져오기 (아마존·와디즈·Meta광고·오늘의집)</div>
+        <div class="form-stack">
+          <textarea id="inpCommerceJson" class="text-input" rows="5" placeholder='[{"source":"amazon_movers","title":"Magnetic Cable Organizer","url":"https://www.amazon.com/dp/EXAMPLE","price":"$14.99","note":"24h 판매 +320%"}]'></textarea>
+          <button class="btn btn-primary btn-sm" id="btnImportCommerce">커머스 JSON → 파이프라인 유입</button>
+        </div>
+      </div>
+      <div class="panel-block">
+        <div class="panel-label">유입된 커머스 시그널 상품 (${comItems.length}건)</div>
+        ${importedHtml}
+      </div>
+      <div class="panel-block">
+        <div class="panel-label">검증된 20~40대 소싱 런치패드 (${launchpad.length}개 채널)</div>
+        <div class="hint-note" style="margin-bottom:8px;">봇 차단/Cloudflare 우회 없이 공식 필터가 걸린 화면을 1클릭으로 열어 실제 구매 검증 상품을 탐색합니다.</div>
+        ${launchHtml}
+      </div>
+    `;
+    container.querySelector("#btnLoadDatalab")?.addEventListener("click", () => actions.loadDatalab());
+    container.querySelector("#btnImportCommerce")?.addEventListener("click", () => {
+      const raw = container.querySelector("#inpCommerceJson").value.trim();
+      actions.importCommerceJson(raw);
+    });
+    return;
+  }
+
+  if (nodeId === "viral_filter") {
+    const fcfg = state.workflow_config?.filter || {};
+    const top = (state.candidates || []).slice(0, 15);
+    container.innerHTML = `
+      ${headHtml}
+      <div class="panel-block">
+        <div class="panel-label">구매의도 필터 기준 (재크롤링 없이 $0 재실행)</div>
         <div class="field-grid">
-          <label>최소 조회수<input type="number" id="fMinViews" class="text-input" value="${fcfg.min_views ?? 15000}" /></label>
-          <label>최소 Outlier 배수<input type="number" step="0.1" id="fMinOutlier" class="text-input" value="${fcfg.min_outlier_ratio ?? 1.0}" /></label>
-          <label>최대 경과 시간(h)<input type="number" id="fMaxAge" class="text-input" value="${fcfg.max_age_hours ?? 720}" /></label>
-          <label>캡처 대상 최대 수<input type="number" id="fMaxCap" class="text-input" value="${fcfg.max_capture_items ?? 6}" /></label>
+          <label>최소 조회수<input type="number" id="fMinViews" class="text-input" value="${fcfg.min_views ?? 10000}" /></label>
+          <label>최대 구독자(기획사 차단)<input type="number" id="fMaxSubs" class="text-input" value="${fcfg.max_channel_subs ?? 500000}" /></label>
+          <label>최소 구매의도 점수<input type="number" id="fMinIntent" class="text-input" value="${fcfg.min_purchase_intent_score ?? 28}" /></label>
+          <label>최대 경과 시간(h)<input type="number" id="fMaxAge" class="text-input" value="${fcfg.max_age_hours ?? 4320}" /></label>
+          <label>캡처 대상 최대 수<input type="number" id="fMaxCap" class="text-input" value="${fcfg.max_capture_items ?? 8}" /></label>
+          <label style="display:flex;flex-direction:row;align-items:center;gap:7px;font-size:11.5px;padding-top:16px;cursor:pointer;">
+            <input type="checkbox" id="fFetchComments" style="width:auto;margin:0;" ${fcfg.fetch_buyer_comments !== false ? "checked" : ""} />
+            <span>상위 후보 댓글 구매질문 스캔</span>
+          </label>
         </div>
         <div class="action-row" style="margin-top:8px;">
           <button class="btn btn-primary" id="btnApplyReanalyze">이 기준으로 DB 재분석 ($0)</button>
         </div>
       </div>
       <div class="panel-block">
-        <div class="panel-label">상위 스코어링 결과</div>
+        <div class="panel-label">구매의도 스코어링 결과 (상위 ${top.length}건)</div>
         ${top
           .map(
             (c) => `
           <div class="mini-card">
             <div class="mini-card-head">
               <a class="mini-title" href="${esc(c.video.url)}" target="_blank" rel="noopener">${esc(c.video.title)}</a>
-              <span class="tag ${c.video.passed_filter ? "tag-ok" : ""}">${c.video.passed_filter ? "통과" : "제외"}</span>
+              <span class="tag ${c.video.agency_blocked ? "tag-risk" : c.video.passed_filter ? "tag-ok" : ""}">${c.video.agency_blocked ? "차단됨" : c.video.passed_filter ? "통과" : "제외"}</span>
             </div>
             <div class="mini-meta">
-              <span>점수 <strong>${c.video.trend_score}</strong></span>
+              <span>@${esc(c.video.author)}</span>
+              ${c.video.channel_subs > 0 ? `<span>구독 ${fmtNum(c.video.channel_subs)}</span>` : ""}
               <span>조회 ${fmtNum(c.video.views)}</span>
-              <span>${c.video.outlier_ratio.toFixed(2)}x</span>
               <span>${fmtNum(Math.round(c.video.velocity_per_hr))}/h</span>
             </div>
+            <div class="tag-row">${intentBadgesHtml(c.video)}</div>
+            ${
+              c.video.commerce_links?.length
+                ? `<div style="font-size:10.5px;margin-top:4px;">링크: ${c.video.commerce_links.map((u) => `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(u.slice(0, 42))} ↗</a>`).join(" · ")}</div>`
+                : ""
+            }
+            ${
+              c.video.buyer_comment_samples?.length
+                ? `<div class="hint-note" style="margin-top:4px;font-size:10.5px;">구매댓글: ${c.video.buyer_comment_samples.slice(0, 2).map(esc).join(" / ")}</div>`
+                : ""
+            }
             <div style="font-size:11px;color:var(--ink-muted);margin-top:4px;">${esc(c.video.filter_reason)}</div>
           </div>`
           )
@@ -223,9 +353,11 @@ export function renderNodeInspector(container, nodeId, state, actions) {
     container.querySelector("#btnApplyReanalyze")?.addEventListener("click", () => {
       actions.runPipeline("reanalyze", {
         min_views: Number(container.querySelector("#fMinViews").value || 0),
-        min_outlier_ratio: Number(container.querySelector("#fMinOutlier").value || 0),
-        max_age_hours: Number(container.querySelector("#fMaxAge").value || 720),
-        max_capture_items: Number(container.querySelector("#fMaxCap").value || 6),
+        max_channel_subs: Number(container.querySelector("#fMaxSubs").value || 500000),
+        min_purchase_intent_score: Number(container.querySelector("#fMinIntent").value || 0),
+        max_age_hours: Number(container.querySelector("#fMaxAge").value || 4320),
+        max_capture_items: Number(container.querySelector("#fMaxCap").value || 8),
+        fetch_buyer_comments: !!container.querySelector("#fFetchComments")?.checked,
       });
     });
     return;

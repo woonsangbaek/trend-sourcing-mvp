@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from core.capture import capture_video_frames
+from core.commerce_sources import fetch_naver_datalab_insights
 from core.discovery import (
     collect_instagram,
     collect_tiktok,
@@ -16,6 +17,11 @@ from core.discovery import (
     collect_youtube_search,
 )
 from core.extraction import extract_product_and_hooks
+from core.intent_scorer import (
+    analyze_comments_for_intent,
+    fetch_top_comments,
+    score_purchase_intent,
+)
 from core.market_matcher import check_domestic_market
 from core.models import (
     DAGEdgeSpec,
@@ -49,42 +55,52 @@ def build_default_dag() -> tuple[list[DAGNodeSpec], list[DAGEdgeSpec]]:
         ),
         DAGNodeSpec(
             id="collect_yt",
-            label="YouTube Shorts",
-            subtitle="채널 피드 + 검색(ytsearch)",
+            label="YouTube Shopping",
+            subtitle="구매의도 해시태그 + 소형채널",
             stage=1,
             group="discovery",
             x=310,
-            y=95,
-            z=-1.8,
+            y=10,
+            z=-2.4,
         ),
         DAGNodeSpec(
             id="collect_tt",
-            label="TikTok Trending",
+            label="TikTok Commerce",
             subtitle="Apify / 공개 URL 폴백",
             stage=1,
             group="discovery",
             x=310,
-            y=230,
-            z=0,
+            y=142,
+            z=-0.8,
         ),
         DAGNodeSpec(
             id="collect_ig",
-            label="Instagram Reels",
-            subtitle="Apify 해시태그 스크래퍼",
+            label="Instagram / Muse",
+            subtitle="Apify / Meta Muse 브릿지",
             stage=1,
             group="discovery",
             x=310,
-            y=365,
-            z=1.8,
+            y=274,
+            z=0.8,
+        ),
+        DAGNodeSpec(
+            id="collect_commerce",
+            label="Commerce Signals",
+            subtitle="아마존·와디즈·DataLab·광고",
+            stage=1,
+            group="discovery",
+            x=310,
+            y=406,
+            z=2.4,
         ),
         DAGNodeSpec(
             id="viral_filter",
-            label="Viral & Trend Filter",
-            subtitle="중복제거 · 속도 · Outlier 점수",
+            label="Purchase Intent Filter",
+            subtitle="기획사차단 · 구매링크 · 댓글",
             stage=2,
             group="scoring",
             x=575,
-            y=230,
+            y=215,
             z=0,
         ),
         DAGNodeSpec(
@@ -94,7 +110,7 @@ def build_default_dag() -> tuple[list[DAGNodeSpec], list[DAGEdgeSpec]]:
             stage=3,
             group="media",
             x=825,
-            y=230,
+            y=215,
             z=0,
         ),
         DAGNodeSpec(
@@ -104,7 +120,7 @@ def build_default_dag() -> tuple[list[DAGNodeSpec], list[DAGEdgeSpec]]:
             stage=4,
             group="intelligence",
             x=1075,
-            y=230,
+            y=215,
             z=0,
         ),
         DAGNodeSpec(
@@ -114,7 +130,7 @@ def build_default_dag() -> tuple[list[DAGNodeSpec], list[DAGEdgeSpec]]:
             stage=5,
             group="catalog",
             x=1325,
-            y=230,
+            y=215,
             z=0,
         ),
         DAGNodeSpec(
@@ -124,7 +140,7 @@ def build_default_dag() -> tuple[list[DAGNodeSpec], list[DAGEdgeSpec]]:
             stage=6,
             group="export",
             x=1585,
-            y=150,
+            y=135,
             z=-1.3,
         ),
         DAGNodeSpec(
@@ -134,18 +150,20 @@ def build_default_dag() -> tuple[list[DAGNodeSpec], list[DAGEdgeSpec]]:
             stage=6,
             group="export",
             x=1585,
-            y=310,
+            y=295,
             z=1.3,
         ),
     ]
     edges = [
-        DAGEdgeSpec(id="e_hub_yt", source="query_hub", target="collect_yt", label="KO/EN 쿼리"),
-        DAGEdgeSpec(id="e_hub_tt", source="query_hub", target="collect_tt", label="트렌드 키워드"),
-        DAGEdgeSpec(id="e_hub_ig", source="query_hub", target="collect_ig", label="해시태그"),
+        DAGEdgeSpec(id="e_hub_yt", source="query_hub", target="collect_yt", label="구매해시태그"),
+        DAGEdgeSpec(id="e_hub_tt", source="query_hub", target="collect_tt", label="트렌드"),
+        DAGEdgeSpec(id="e_hub_ig", source="query_hub", target="collect_ig", label="Muse/릴스"),
+        DAGEdgeSpec(id="e_hub_com", source="query_hub", target="collect_commerce", label="커머스"),
         DAGEdgeSpec(id="e_yt_f", source="collect_yt", target="viral_filter"),
         DAGEdgeSpec(id="e_tt_f", source="collect_tt", target="viral_filter"),
         DAGEdgeSpec(id="e_ig_f", source="collect_ig", target="viral_filter"),
-        DAGEdgeSpec(id="e_f_cap", source="viral_filter", target="capture", label="Top N"),
+        DAGEdgeSpec(id="e_com_f", source="collect_commerce", target="viral_filter"),
+        DAGEdgeSpec(id="e_f_cap", source="viral_filter", target="capture", label="Intent Top N"),
         DAGEdgeSpec(id="e_cap_ext", source="capture", target="extract", label="키프레임"),
         DAGEdgeSpec(id="e_ext_mkt", source="extract", target="market_match", label="상품/키워드"),
         DAGEdgeSpec(id="e_mkt_sh", source="market_match", target="draft_shopify", label="USD Draft"),
@@ -158,12 +176,9 @@ def score_and_filter_videos(
     videos: list[VideoItem],
     filter_cfg: dict[str, Any],
 ) -> tuple[list[VideoItem], list[VideoItem]]:
-    """Computes channel median outlier ratio, view velocity/hr, engagement rate, and unified trend_score."""
+    """Computes channel median outlier ratio, view velocity/hr, engagement rate, and v2 purchase_intent_score."""
     now_ts = int(time.time())
-    max_age_h = float(filter_cfg.get("max_age_hours", 720))
-    min_views = int(filter_cfg.get("min_views", 15000))
-    min_outlier = float(filter_cfg.get("min_outlier_ratio", 1.0))
-    min_vel = float(filter_cfg.get("min_velocity_per_hr", 50.0))
+    max_age_h = float(filter_cfg.get("max_age_hours", 4320))
     max_capture = int(filter_cfg.get("max_capture_items", 6))
 
     by_author: dict[tuple[str, str], list[int]] = defaultdict(list)
@@ -182,41 +197,28 @@ def score_and_filter_videos(
         vel = round(v.views / age_h, 2)
         outlier = round(v.views / med, 2)
         eng = round((v.likes + v.comments) / max(v.views, 1), 4)
-        # Stream bonus: keyword/trend search matches are prioritized alongside strong viral outliers
-        stream_bonus = 12.0 if v.stream in ("keyword_search", "trend_search") else 0.0
-        trend_score = round(
-            min(100.0, stream_bonus + min(outlier * 16.0, 38.0) + min(vel / 280.0, 32.0) + min(eng * 900.0, 18.0)),
-            1,
-        )
 
-        reasons: list[str] = []
-        ok = True
-        if v.upload_ts > 0 and age_h > max_age_h:
-            ok = False
-            reasons.append(f"경과 {age_h:.0f}h > {max_age_h:.0f}h")
-        if v.views < min_views:
-            ok = False
-            reasons.append(f"조회수 {v.views:,} < {min_views:,}")
-        if outlier < min_outlier and vel < min_vel:
-            ok = False
-            reasons.append(f"배수 {outlier:.2f}x / 속도 {vel:.0f}/h 미달")
-
-        updated = v.model_copy(
-            update={
-                "age_hours": round(age_h, 1),
-                "velocity_per_hr": vel,
-                "outlier_ratio": outlier,
-                "engagement_rate": eng,
-                "trend_score": trend_score,
-                "passed_filter": ok,
-                "filter_reason": "통과" if ok else " · ".join(reasons),
-            }
+        updated = score_purchase_intent(
+            v,
+            age_hours=age_h,
+            velocity=vel,
+            outlier=outlier,
+            eng_rate=eng,
+            filter_cfg=filter_cfg,
         )
         scored.append(updated)
-        if ok:
+        if updated.passed_filter and not updated.agency_blocked:
             passed.append(updated)
 
-    passed.sort(key=lambda x: (1 if x.stream in ("keyword_search", "trend_search") else 0, x.trend_score, x.views), reverse=True)
+    passed.sort(
+        key=lambda x: (
+            x.purchase_intent_score,
+            1 if x.has_commerce_link else 0,
+            x.views_to_subs_ratio,
+            x.views,
+        ),
+        reverse=True,
+    )
     return scored, passed[:max_capture]
 
 
@@ -377,16 +379,17 @@ class WorkflowOrchestrator:
             self._pulse_edge("e_hub_yt", True)
             self._pulse_edge("e_hub_tt", True)
             self._pulse_edge("e_hub_ig", True)
+            self._pulse_edge("e_hub_com", True)
 
             # --------------------------------------------------------------
-            # Stage 1: Discovery (YouTube / TikTok / Instagram)
+            # Stage 1: Discovery (YouTube / TikTok / Instagram / Commerce)
             # --------------------------------------------------------------
             raw_pool: list[VideoItem] = []
             if mode == "full":
                 # YouTube
                 t1 = time.monotonic()
                 yt_q_cnt = sum(1 for q in plan.queries if q.platform in ("youtube", "all"))
-                self._set_node("collect_yt", status="running", in_count=yt_q_cnt, message="YouTube 검색/채널 수집 중...")
+                self._set_node("collect_yt", status="running", in_count=yt_q_cnt, message="YouTube 구매의도 해시태그 수집 중...")
                 disc_cfg = self.cfg.get("discovery", {})
                 delay = tuple(disc_cfg.get("request_delay_sec", [0.8, 1.6]))
                 yt_items: list[VideoItem] = []
@@ -415,7 +418,7 @@ class WorkflowOrchestrator:
                     out_count=len(yt_items),
                     duration_ms=int((time.monotonic() - t1) * 1000),
                     cost_usd=0.0,
-                    message=f"YouTube {len(yt_items)}건 수집 (검색+채널, 비용 $0)",
+                    message=f"YouTube {len(yt_items)}건 수집 (구매해시태그+소형채널, 비용 $0)",
                 )
                 self._log("collect_yt", "info", f"YouTube Shorts {len(yt_items)}건 수집 완료")
                 self._pulse_edge("e_yt_f", True)
@@ -452,8 +455,33 @@ class WorkflowOrchestrator:
                 self._log("collect_ig", "info" if ig_items else "warn", ig_msg)
                 self._pulse_edge("e_ig_f", bool(ig_items))
 
+                # Stage 1D: Commerce Signals (DB imports + official Naver DataLab Shopping Insight API)
+                t_com = time.monotonic()
+                existing_videos = self.store.list_videos()
+                commerce_cnt = sum(1 for v in existing_videos if v.platform == "commerce")
+                datalab = fetch_naver_datalab_insights(ages=["20", "30", "40"])
+                dl_ok = datalab.get("status") == "ok"
+                if commerce_cnt > 0 or dl_ok:
+                    com_status = "completed"
+                    dl_txt = f"DataLab {len(datalab.get('results', []))}개 카테고리 연동" if dl_ok else "DataLab 미설정"
+                    com_msg = f"커머스 시드 {commerce_cnt}건 · {dl_txt}"
+                else:
+                    com_status = "skipped"
+                    com_msg = "커머스 시드 0건 · DataLab 미설정 (런치패드/JSON 가져오기 가능)"
+                self._set_node(
+                    "collect_commerce",
+                    status=com_status,
+                    in_count=1,
+                    out_count=commerce_cnt,
+                    duration_ms=int((time.monotonic() - t_com) * 1000),
+                    cost_usd=0.0,
+                    message=com_msg,
+                )
+                self._log("collect_commerce", "info" if com_status == "completed" else "warn", com_msg)
+                self._pulse_edge("e_com_f", commerce_cnt > 0 or dl_ok)
+
                 # Merge with existing DB pool so trend/outlier medians stay rich
-                existing_map = {(v.platform, v.item_id): v for v in self.store.list_videos()}
+                existing_map = {(v.platform, v.item_id): v for v in existing_videos}
                 for item in raw_pool:
                     existing_map[(item.platform, item.item_id)] = item
                 all_videos = list(existing_map.values())
@@ -464,24 +492,70 @@ class WorkflowOrchestrator:
                 yt_cnt = sum(1 for v in all_videos if v.platform == "youtube")
                 tt_cnt = sum(1 for v in all_videos if v.platform == "tiktok")
                 ig_cnt = sum(1 for v in all_videos if v.platform == "instagram")
+                com_cnt = sum(1 for v in all_videos if v.platform == "commerce")
                 self._set_node("collect_yt", status="completed", out_count=yt_cnt, duration_ms=12, message=f"DB 캐시 재사용 {yt_cnt}건 (재크롤링 비용 $0)")
                 self._set_node("collect_tt", status="completed" if tt_cnt else "skipped", out_count=tt_cnt, duration_ms=4, message=f"DB 캐시 {tt_cnt}건" if tt_cnt else "APIFY_TOKEN 미설정 — 건너뜀")
                 self._set_node("collect_ig", status="completed" if ig_cnt else "skipped", out_count=ig_cnt, duration_ms=4, message=f"DB 캐시 {ig_cnt}건" if ig_cnt else "APIFY_TOKEN 미설정 — 건너뜀")
+                self._set_node("collect_commerce", status="completed" if com_cnt else "skipped", out_count=com_cnt, duration_ms=4, message=f"DB 커머스 시드 {com_cnt}건" if com_cnt else "커머스 시드 0건 — 런치패드/JSON 가져오기 가능")
                 self._pulse_edge("e_yt_f", yt_cnt > 0)
                 self._pulse_edge("e_tt_f", tt_cnt > 0)
                 self._pulse_edge("e_ig_f", ig_cnt > 0)
+                self._pulse_edge("e_com_f", com_cnt > 0)
                 self._log("collect_yt", "info", f"재분석 모드: 저장된 원본 {len(all_videos)}건 재사용 (크롤링 비용 $0.00)")
 
             summary.counts["videos_collected"] = len(all_videos)
 
             # --------------------------------------------------------------
-            # Stage 2: Viral & Trend Filter
+            # Stage 2: Purchase Intent Filter (2A Metadata + 2B Buyer Comments)
             # --------------------------------------------------------------
             t2 = time.monotonic()
-            self._set_node("viral_filter", status="running", in_count=len(all_videos), message="속도·Outlier 계산 중...")
+            self._set_node("viral_filter", status="running", in_count=len(all_videos), message="기획사 차단 · 구매의도 점수 계산 중...")
             scored_all, selected = score_and_filter_videos(all_videos, filter_cfg)
+
+            # Phase 2B: Targeted comment intent scan on top non-blocked YouTube finalists ($0 via yt-dlp)
+            if filter_cfg.get("fetch_buyer_comments", True):
+                max_cmt_scan = int(filter_cfg.get("max_comment_scan_items", 10))
+                min_views_scan = int(filter_cfg.get("min_views", 10000))
+                finalists = [
+                    v for v in scored_all
+                    if v.platform == "youtube" and not v.agency_blocked and v.views >= min_views_scan
+                ]
+                finalists.sort(key=lambda x: (x.purchase_intent_score, x.views_to_subs_ratio, x.views), reverse=True)
+                to_scan = finalists[:max_cmt_scan]
+                scanned_cnt = 0
+                updated_map = {(v.platform, v.item_id): v for v in scored_all}
+                for fv in to_scan:
+                    if mode != "full" and (fv.buyer_comment_hits > 0 or fv.buyer_comment_samples or fv.ai_slop_warning):
+                        continue
+                    self._set_node(
+                        "viral_filter",
+                        status="running",
+                        in_count=len(all_videos),
+                        message=f"구매의도 댓글 스캔 중 ({scanned_cnt + 1}/{len(to_scan)}): {fv.item_id}",
+                    )
+                    comments = fetch_top_comments(fv.url, limit=15)
+                    hits, samples, ai_warn = analyze_comments_for_intent(comments)
+                    updated_map[(fv.platform, fv.item_id)] = fv.model_copy(
+                        update={
+                            "buyer_comment_hits": hits,
+                            "buyer_comment_samples": samples,
+                            "ai_slop_warning": ai_warn,
+                        }
+                    )
+                    scanned_cnt += 1
+                    if hits or ai_warn:
+                        self._log(
+                            "viral_filter",
+                            "warn" if ai_warn else "info",
+                            f"댓글 분석 {fv.item_id}: 구매질문 {hits}건" + (" · AI합성/주작 경고!" if ai_warn else ""),
+                        )
+                if scanned_cnt > 0:
+                    scored_all, selected = score_and_filter_videos(list(updated_map.values()), filter_cfg)
+
             for v in scored_all:
                 self.store.upsert_video(v)
+            blocked_cnt = sum(1 for v in scored_all if v.agency_blocked)
+            link_cnt = sum(1 for v in selected if v.has_commerce_link)
             summary.counts["videos_filtered"] = len(selected)
             self._set_node(
                 "viral_filter",
@@ -489,13 +563,17 @@ class WorkflowOrchestrator:
                 in_count=len(all_videos),
                 out_count=len(selected),
                 duration_ms=int((time.monotonic() - t2) * 1000),
-                message=f"{len(all_videos)}건 중 상위 {len(selected)}건 선정",
+                message=f"기획사 {blocked_cnt}건 차단 · 구매의도 상위 {len(selected)}건 선정 (링크 {link_cnt}건)",
             )
-            self._log("viral_filter", "info", f"필터 통과/상위 선정 {len(selected)}건 (기준: views>={filter_cfg.get('min_views')}, age<={filter_cfg.get('max_age_hours')}h)")
+            self._log(
+                "viral_filter",
+                "info",
+                f"구매의도 필터 완료: 차단 {blocked_cnt}건 / 선정 {len(selected)}건 (최소점수 {filter_cfg.get('min_purchase_intent_score')}, 최대구독자 {filter_cfg.get('max_channel_subs')})",
+            )
             self._pulse_edge("e_f_cap", len(selected) > 0)
 
             # --------------------------------------------------------------
-            # Stage 3: Smart Frame Capture
+            # Stage 3: Smart Frame Capture (skip for platform == "commerce")
             # --------------------------------------------------------------
             t3 = time.monotonic()
             self._set_node("capture", status="running", in_count=len(selected), message="키프레임 캡처 중...")
@@ -503,7 +581,12 @@ class WorkflowOrchestrator:
             captured_map: dict[tuple[str, str], Any] = {}
             total_frames = 0
             cap_cfg = self.cfg.get("capture", {})
+            skipped_commerce = 0
             for v in selected:
+                if v.platform == "commerce":
+                    skipped_commerce += 1
+                    self._log("capture", "info", f"{v.item_id}: 커머스 시그널 항목 — 영상 캡처 생략")
+                    continue
                 existing_cap = self.store.get_capture(v.platform, v.item_id)
                 if existing_cap and existing_cap.frames and mode != "full":
                     captured_map[(v.platform, v.item_id)] = existing_cap
@@ -531,6 +614,9 @@ class WorkflowOrchestrator:
                     self._log("capture", "warn", f"{v.item_id} 캡처 실패: {exc}")
 
             summary.counts["frames_captured"] = total_frames
+            cap_msg = f"{len(captured_map)}개 영상에서 총 {total_frames}장 확보"
+            if skipped_commerce:
+                cap_msg += f" (커머스 {skipped_commerce}건 생략)"
             self._set_node(
                 "capture",
                 status="completed",
@@ -538,7 +624,7 @@ class WorkflowOrchestrator:
                 out_count=total_frames,
                 duration_ms=int((time.monotonic() - t3) * 1000),
                 cost_usd=0.0,
-                message=f"{len(captured_map)}개 영상에서 총 {total_frames}장 확보",
+                message=cap_msg,
             )
             self._pulse_edge("e_cap_ext", len(selected) > 0)
 

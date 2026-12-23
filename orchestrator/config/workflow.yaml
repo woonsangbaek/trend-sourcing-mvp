@@ -1,45 +1,38 @@
-# Unified Trend Sourcing Orchestrator Configuration
-# Combines Trend (velocity), Viral (outlier), and Augmented Text Search streams.
+# Unified Trend Sourcing Orchestrator Configuration — Purchase-Intent Edition
+# Built specifically for Shopify & Naver SmartStore physical product sourcing (20s–40s).
+# Filters OUT mega entertainment/comedy agencies and ranks by purchase intent, NOT raw views.
 
 project:
   name: "TrendFlow Sourcing Studio"
-  version: "1.0.0"
+  version: "2.0.0"
   default_currency: "KRW"
   usd_krw_rate: 1420
 
 discovery:
-  max_videos_per_channel: 8
+  max_videos_per_channel: 6
   max_results_per_search_query: 6
-  request_delay_sec: [0.8, 1.8]
-  # Curated Shorts channels spanning tech/gadgets, desk setup, home/living, and 2030 viral trends
-  youtube_channels:
-    - name: "ITSub잇섭 (테크/가젯)"
-      url: "https://www.youtube.com/@ITSub/shorts"
-      category: "tech_gadget"
-    - name: "NERDULT (2030 바이럴 벤치마크)"
-      url: "https://www.youtube.com/@nerdult/shorts"
-      category: "viral_benchmark"
-    - name: "숏박스 (일상/공감 벤치마크)"
-      url: "https://www.youtube.com/@shortbox/shorts"
-      category: "viral_benchmark"
-    - name: "주언규/생활꿀템 시드검색 대체"
-      url: "https://www.youtube.com/@beebuzz/shorts"
-      category: "home_living"
-      enabled: false
+  request_delay_sec: [0.6, 1.3]
 
-  # Default user text seeds that get augmented into KO/EN/Hashtag platform queries
+  # Entertainment/comedy agencies removed! Add only verified small/mid product-review channels.
+  youtube_channels: []
+
+  # Purchase-intent seed tags/queries spanning 20s, 30s, and 40s physical product buyers
   default_user_queries:
-    - "자취 주방 정리템"
-    - "데스크 셋업 가젯"
-    - "amazon finds"
+    - "살림템"
+    - "내돈내산"
+    - "육아꿀템"
+    - "amazonkitchenfinds"
 
-  # Trend discovery presets (high view velocity)
+  # High-intent commerce discovery presets (product demos, before/after, affiliate tags)
   trend_queries:
-    - "tiktok made me buy it"
-    - "viral gadget review"
-    - "쿠팡 꿀템 추천"
+    - "쿠팡추천템"
+    - "다이소추천템"
+    - "자취꿀템"
+    - "amazonfinds"
+    - "tiktokmademebuyit"
+    - "cleantok"
 
-  # Paid API adapters (automatically skipped with clear status when token is missing)
+  # Paid API adapters (automatically skipped with $0 cost when token is missing)
   tiktok:
     actor_id: "clockworks/tiktok-scraper"
     results_limit: 10
@@ -48,26 +41,52 @@ discovery:
     actor_id: "apify/instagram-reel-scraper"
     results_limit: 10
     hashtags:
+      - "살림템"
+      - "내돈내산"
+      - "육아꿀템"
       - "자취꿀템"
-      - "살림템추천"
-      - "desksetup"
 
 filter:
-  max_age_hours: 2160       # 90 days default for broad product hashtag discovery (tighten to 168 for daily runs)
-  min_views: 5000
-  min_outlier_ratio: 0.8
+  max_age_hours: 4320           # 180 days window so evergreen high-converting product demos surface cleanly
+  min_views: 10000
+  min_outlier_ratio: 0.5
   min_velocity_per_hr: 10.0
   max_capture_items: 6
   prefer_physical_products: true
+  # Sourcing-specific anti-agency & purchase-intent guardrails
+  max_channel_subs: 500000      # Exclude mega entertainment/broadcaster channels (>500k subs)
+  min_purchase_intent_score: 28.0
+  fetch_buyer_comments: true    # 2-stage top-15 comment scan ($0 via yt-dlp) on pre-filtered finalists
+  max_comment_scan_items: 10
+  agency_blacklist:
+    - "숏박스"
+    - "너덜트"
+    - "nerdult"
+    - "침착맨"
+    - "피식대학"
+    - "워크맨"
+    - "문명특급"
+    - "mbc"
+    - "sbs"
+    - "kbs"
+    - "tvn"
+    - "jtbc"
+    - "hybe"
+    - "smtown"
+    - "jyp"
+    - "yg entertainment"
+    - "studio waffle"
+    - "딩고"
+    - "1thek"
 
 capture:
-  default_mode: "yt-dlp"    # "browser" | "yt-dlp"
+  default_mode: "yt-dlp"        # "browser" | "yt-dlp"
   max_frames_per_video: 5
   phash_threshold: 6
   min_blur_warning: 35.0
 
 extraction:
-  default_tagger: "auto"    # "auto" (gemini -> heuristic) | "gemini" | "ollama" | "heuristic"
+  default_tagger: "auto"        # "auto" (gemini -> heuristic) | "gemini" | "ollama" | "heuristic"
   ollama_model: "qwen3-vl:2b-instruct"
   gemini_model: "gemini-3.5-flash-lite"
   deep_research_agent: "deep-research-preview-04-2026"
@@ -85,12 +104,12 @@ market:
 stores:
   shopify:
     enabled: true
-    mode: "draft_only"      # live only if SHOPIFY_STORE_DOMAIN + SHOPIFY_ACCESS_TOKEN set AND explicitly approved
+    mode: "draft_only"          # live only if SHOPIFY_STORE_DOMAIN + SHOPIFY_ACCESS_TOKEN set AND explicitly approved
     vendor: "TrendFlow Curated"
     markup_multiplier: 2.3
   smartstore:
     enabled: true
-    mode: "draft_only"      # live only if NAVER_COMMERCE_CLIENT_ID + SECRET set AND explicitly approved
+    mode: "draft_only"          # live only if NAVER_COMMERCE_CLIENT_ID + SECRET set AND explicitly approved
     delivery_fee_krw: 3000
     markup_multiplier: 2.1
 
@@ -104,6 +123,6 @@ budget:
     apify_tiktok_item_usd: 0.004
     apify_instagram_item_usd: 0.0026
     ollama_local_call_usd: 0.0
-    gemini_flash_lite_call_usd: 0.0004
+    gemini_flash_lite_call_usd: 0.0003
     gemini_flash_call_usd: 0.0012
     naver_search_call_usd: 0.0

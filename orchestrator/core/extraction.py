@@ -76,9 +76,13 @@ def _heuristic_extract(video: VideoItem, prompt_version: str) -> ExtractionResul
     cleaned_blob = re.sub(r"@\w+", " ", cleaned_blob)
     lower = cleaned_blob.lower()
 
-    has_product_signal = bool(re.search(PRODUCT_HINTS, lower))
-    has_comedy_signal = bool(re.search(COMEDY_NON_PRODUCT, lower))
-    is_physical = has_product_signal and not (has_comedy_signal and "꿀템" not in lower and "gadget" not in lower)
+    has_product_signal = bool(re.search(PRODUCT_HINTS, lower)) or video.platform == "commerce"
+    has_comedy_signal = bool(re.search(COMEDY_NON_PRODUCT, lower)) if video.platform != "commerce" else False
+    is_physical = (
+        True
+        if video.platform == "commerce"
+        else (has_product_signal and not (has_comedy_signal and "꿀템" not in lower and "gadget" not in lower))
+    )
 
     # Identify category
     category = "entertainment" if (has_comedy_signal and not is_physical) else "home_living"
@@ -117,7 +121,7 @@ def _heuristic_extract(video: VideoItem, prompt_version: str) -> ExtractionResul
         prod_ko = clean_title if re.search(r"[가-힣]", clean_title) else (kw_ko[0] if kw_ko else cat_label)
         prod_en = " ".join(kw_en[:3]).title() if kw_en else category.replace("_", " ").title()
         sourcing_terms = [x for x in [prod_en, " ".join(kw_en[:2]), " ".join(kw_ko[:2])] if x.strip()]
-        confidence = 0.72 if has_product_signal else 0.45
+        confidence = 0.90 if video.platform == "commerce" else (0.72 if has_product_signal else 0.45)
     else:
         prod_ko = ""
         prod_en = ""
@@ -139,13 +143,20 @@ def _heuristic_extract(video: VideoItem, prompt_version: str) -> ExtractionResul
         hook_type = "시각자극"
 
     pacing = "빠름" if video.duration_sec and video.duration_sec <= 35 else ("보통" if video.duration_sec <= 75 else "느림")
-    fit_score = 4 if (is_physical and video.views >= 30000) else (3 if video.views >= 50000 else 2)
+    fit_score = (
+        5
+        if video.platform == "commerce"
+        else (4 if (is_physical and (video.has_commerce_link or video.purchase_intent_score >= 45 or video.views >= 30000)) else (3 if video.views >= 50000 else 2))
+    )
     risk = _assess_risks(cleaned_blob)
 
-    why_viral = (
-        f"조회수 {video.views:,} · 시간당 {video.velocity_per_hr:,.0f}회 · 채널 대비 {video.outlier_ratio:.2f}배로 "
-        + (f"실물 상품({cat_label}) 반응이 뚜렷함" if is_physical else "비실물/유머 콘텐츠로 소싱 제외 권장")
-    )
+    if video.platform == "commerce":
+        why_viral = f"커머스 시그널({video.author}) 기반 직수집 실물 상품 — 구매 검증 완료 채널 유입"
+    else:
+        why_viral = (
+            f"조회수 {video.views:,} · 시간당 {video.velocity_per_hr:,.0f}회 · 구매의도 {video.purchase_intent_score:.0f}점으로 "
+            + (f"실물 상품({cat_label}) 반응이 뚜렷함" if is_physical else "비실물/유머 콘텐츠로 소싱 제외 권장")
+        )
 
     return ExtractionResult(
         platform=video.platform,
@@ -196,11 +207,14 @@ def extract_product_and_hooks(
 
     prompt = (
         f"You are a Korean SmartStore & Shopify product sourcing analyst.\n"
-        f"Analyze the short-form video metadata + early hook frames.\n"
+        f"Analyze the short-form video/commerce item metadata + early hook frames.\n"
         f"- Platform: {video.platform}\n- Author: {video.author}\n"
-        f"- Title: {video.title}\n- Description: {video.description[:300]}\n"
+        f"- Title: {video.title}\n- Description: {video.description[:400]}\n"
         f"- Matched Search Query: {video.matched_query}\n"
-        f"- Views: {video.views:,} / Velocity: {video.velocity_per_hr:,.1f}/hr / Outlier: {video.outlier_ratio:.2f}x\n"
+        f"- Views: {video.views:,} / Subs: {video.channel_subs:,} / Views-to-Subs: {video.views_to_subs_ratio:.1f}x\n"
+        f"- Purchase Intent Score: {video.purchase_intent_score:.1f} / Commerce Link: {video.has_commerce_link}\n"
+        f"- Buyer Comment Hits: {video.buyer_comment_hits} / Samples: {'; '.join(video.buyer_comment_samples[:3])}\n"
+        f"- AI Slop Warning: {video.ai_slop_warning} / Age Cohorts: {', '.join(video.age_cohort_tags)}\n"
         "Return strict JSON matching the schema. Flag KC certification, MFDS/food/cosmetic, and IP/brand risks conservatively."
     )
 

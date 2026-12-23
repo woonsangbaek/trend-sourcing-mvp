@@ -603,13 +603,14 @@ class UnifiedStore:
                     updated_at=dec_ts or v.last_seen_at,
                 )
             )
-        # Prioritize captured + analyzed + high trend score
+        # Prioritize non-blocked sourcing winners by purchase intent score
         candidates.sort(
             key=lambda c: (
-                1 if c.capture and c.capture.frames else 0,
+                0 if c.video.agency_blocked else 1,
                 1 if c.video.passed_filter else 0,
+                c.video.purchase_intent_score,
+                1 if c.capture and c.capture.frames else 0,
                 c.market.recommendation_score if c.market else 0.0,
-                c.video.trend_score,
                 c.video.views,
             ),
             reverse=True,

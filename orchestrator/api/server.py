@@ -15,6 +15,11 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from core.commerce_sources import (
+    CURATED_RESEARCH_LAUNCHPAD,
+    fetch_naver_datalab_insights,
+    normalize_commerce_imports,
+)
 from core.models import ReviewDecision
 from core.pipeline import WorkflowOrchestrator
 from core.query_engine import augment_queries, load_yaml_safe
@@ -64,7 +69,9 @@ def _hydrate_dag_from_store() -> None:
     yt_cnt = sum(1 for c in candidates if c.video.platform == "youtube")
     tt_cnt = sum(1 for c in candidates if c.video.platform == "tiktok")
     ig_cnt = sum(1 for c in candidates if c.video.platform == "instagram")
-    passed_cnt = sum(1 for c in candidates if c.video.passed_filter)
+    com_cnt = sum(1 for c in candidates if c.video.platform == "commerce")
+    blocked_cnt = sum(1 for c in candidates if c.video.agency_blocked)
+    passed_cnt = sum(1 for c in candidates if c.video.passed_filter and not c.video.agency_blocked)
     cap_videos = [c for c in candidates if c.capture and c.capture.frames]
     total_frames = sum(len(c.capture.frames) for c in cap_videos if c.capture)
     ext_cnt = sum(1 for c in candidates if c.extraction)
@@ -77,11 +84,12 @@ def _hydrate_dag_from_store() -> None:
     llm_cost = sum(c.extraction.estimated_cost_usd for c in candidates if c.extraction)
 
     updates = {
-        "query_hub": ("completed" if q_cnt else "idle", in_q, q_cnt, 0.0, f"{q_cnt}개 플랫폼별 검색/해시태그 쿼리 준비됨"),
+        "query_hub": ("completed" if q_cnt else "idle", in_q, q_cnt, 0.0, f"{q_cnt}개 구매의도 검색/해시태그 쿼리 준비됨"),
         "collect_yt": ("completed" if yt_cnt else "idle", q_cnt, yt_cnt, 0.0, f"YouTube Shorts {yt_cnt}건 확보 (비용 $0)"),
         "collect_tt": ("completed" if tt_cnt else "skipped", 0, tt_cnt, 0.0, f"TikTok {tt_cnt}건" if tt_cnt else "APIFY_TOKEN 미설정 — 건너뜀"),
-        "collect_ig": ("completed" if ig_cnt else "skipped", 0, ig_cnt, 0.0, f"Instagram {ig_cnt}건" if ig_cnt else "APIFY_TOKEN 미설정 — 건너뜀"),
-        "viral_filter": ("completed" if candidates else "idle", len(candidates), passed_cnt or len(cap_videos), 0.0, f"{len(candidates)}건 스코어링 → 상위 {passed_cnt or len(cap_videos)}건 통과"),
+        "collect_ig": ("completed" if ig_cnt else "skipped", 0, ig_cnt, 0.0, f"Instagram {ig_cnt}건" if ig_cnt else "APIFY_TOKEN 미설정 / Muse 브릿지 대기"),
+        "collect_commerce": ("completed" if com_cnt else "skipped", 0, com_cnt, 0.0, f"커머스 시드 {com_cnt}건 유입" if com_cnt else "커머스 시드 0건 — 런치패드/JSON 가져오기 가능"),
+        "viral_filter": ("completed" if candidates else "idle", len(candidates), passed_cnt, 0.0, f"기획사 {blocked_cnt}건 차단 · 구매의도 통과 {passed_cnt}건"),
         "capture": ("completed" if total_frames else "idle", len(cap_videos), total_frames, 0.0, f"{len(cap_videos)}개 영상에서 총 {total_frames}장 캡처 완료"),
         "extract": ("completed" if ext_cnt else "idle", ext_cnt, phys_cnt, llm_cost, f"{ext_cnt}건 분석 → 실물 상품 후보 {phys_cnt}건"),
         "market_match": ("completed" if mkt_cnt else "idle", mkt_cnt, phys_cnt, 0.0, "네이버 검색 링크 및 25~30% 마진 상한 산출"),
@@ -99,9 +107,11 @@ def _hydrate_dag_from_store() -> None:
 
     active_edges = {
         "e_hub_yt": q_cnt > 0,
+        "e_hub_com": com_cnt > 0,
         "e_yt_f": yt_cnt > 0,
         "e_tt_f": tt_cnt > 0,
         "e_ig_f": ig_cnt > 0,
+        "e_com_f": com_cnt > 0,
         "e_f_cap": len(cap_videos) > 0,
         "e_cap_ext": ext_cnt > 0,
         "e_ext_mkt": mkt_cnt > 0,
@@ -151,6 +161,13 @@ class RunPipelineRequest(BaseModel):
     min_views: Optional[int] = None
     min_outlier_ratio: Optional[float] = None
     max_age_hours: Optional[int] = None
+    max_channel_subs: Optional[int] = None
+    min_purchase_intent_score: Optional[float] = None
+    fetch_buyer_comments: Optional[bool] = None
+
+
+class CommerceImportRequest(BaseModel):
+    items: list[dict[str, Any]]
 
 
 class DecisionRequest(BaseModel):
@@ -216,6 +233,7 @@ def get_state():
         "storage_backend": store.backend,
         "env_status": env_status,
         "gemini_models": GEMINI_MODELS,
+        "commerce_launchpad": CURATED_RESEARCH_LAUNCHPAD,
         "workflow_config": {
             "default_user_queries": cfg.get("discovery", {}).get("default_user_queries", []),
             "trend_queries": cfg.get("discovery", {}).get("trend_queries", []),
@@ -266,6 +284,12 @@ def trigger_pipeline(req: RunPipelineRequest):
         filter_overrides["min_outlier_ratio"] = req.min_outlier_ratio
     if req.max_age_hours is not None:
         filter_overrides["max_age_hours"] = req.max_age_hours
+    if req.max_channel_subs is not None:
+        filter_overrides["max_channel_subs"] = req.max_channel_subs
+    if req.min_purchase_intent_score is not None:
+        filter_overrides["min_purchase_intent_score"] = req.min_purchase_intent_score
+    if req.fetch_buyer_comments is not None:
+        filter_overrides["fetch_buyer_comments"] = req.fetch_buyer_comments
 
     def _worker():
         try:
@@ -578,6 +602,42 @@ async def muse_mcp_endpoint(request: Request):
         return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}
 
     return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": f"Unsupported method: {method}"}}
+
+
+# ---------------------------------------------------------------------------
+# Commerce Signal Channels: Launchpad, Naver DataLab API, Manual JSON Import
+# ---------------------------------------------------------------------------
+@app.get("/api/commerce/launchpad")
+def get_commerce_launchpad():
+    return {"launchpad": CURATED_RESEARCH_LAUNCHPAD}
+
+
+@app.get("/api/commerce/datalab")
+def get_commerce_datalab(ages: str = Query("20,30,40")):
+    age_list = [a.strip() for a in ages.split(",") if a.strip()]
+    return fetch_naver_datalab_insights(ages=age_list or ["20", "30", "40"])
+
+
+@app.post("/api/commerce/import")
+def import_commerce_signals(req: CommerceImportRequest):
+    normalized = normalize_commerce_imports(req.items)
+    imported = 0
+    updated = 0
+    item_ids: list[str] = []
+    for item in normalized:
+        if store.upsert_video(item):
+            imported += 1
+        else:
+            updated += 1
+        item_ids.append(item.item_id)
+
+    _hydrate_dag_from_store()
+    orchestrator._log(
+        "collect_commerce",
+        "info",
+        f"커머스 시그널 유입 완료: 신규 {imported}건, 갱신 {updated}건",
+    )
+    return {"imported": imported, "updated": updated, "item_ids": item_ids}
 
 
 @app.get("/api/stream")
