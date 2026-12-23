@@ -26,6 +26,20 @@ from core.platform_benchmarks import build_platform_intel_report
 from core.query_engine import augment_queries, load_yaml_safe
 from core.storage import UnifiedStore
 from core.store_adapters import build_shopify_draft, build_smartstore_draft
+from core.validation_lab import (
+    MetaAdRef,
+    ReviewPainItem,
+    SkuHypothesis,
+    ValidationLabStore,
+    ValidationProject,
+    analyze_reviews,
+    build_meta_ad_links,
+    build_starter_sample_project,
+    export_project_csvs,
+    generate_hypothesis_drafts,
+    parse_bulk_reviews,
+    summarize_pain_points,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +54,7 @@ load_dotenv(ORCH_ROOT / ".env", override=True)
 
 cfg = load_yaml_safe(CONFIG_PATH)
 store = UnifiedStore(STORAGE_DIR)
+val_store = ValidationLabStore(STORAGE_DIR)
 orchestrator = WorkflowOrchestrator(store, cfg)
 
 # Seed existing shorts_radar data if orchestrator store is empty on first launch
@@ -137,7 +152,6 @@ app.add_middleware(
 app.mount("/media/frames", StaticFiles(directory=str(store.frames_root)), name="frames")
 app.mount("/css", StaticFiles(directory=str(WEB_DIR / "css")), name="css")
 app.mount("/js", StaticFiles(directory=str(WEB_DIR / "js")), name="js")
-app.mount("/vendor", StaticFiles(directory=str(WEB_DIR / "vendor")), name="vendor")
 
 _run_lock = threading.Lock()
 
@@ -646,6 +660,145 @@ def import_commerce_signals(req: CommerceImportRequest):
 def get_platform_intel():
     candidates = store.list_candidates()
     return build_platform_intel_report(candidates)
+
+
+# ---------------------------------------------------------------------------
+# Standalone Validation Lab API (Meta 30d+ Ads + 1-3★ Reviews + 3 SKU Bundle)
+# Completely decoupled from video crawling pipeline (/api/pipeline/*).
+# ---------------------------------------------------------------------------
+class CreateValidationProjectRequest(BaseModel):
+    name: str
+    category_keyword: str = ""
+    notes: str = ""
+    seed_sample: bool = False
+
+
+class BulkReviewPasteRequest(BaseModel):
+    raw_text: str
+    default_platform: str = "naver"
+    default_product: str = ""
+    default_rating: int = 2
+
+
+class AnalyzeValidationRequest(BaseModel):
+    use_llm: bool = False
+    gemini_model: str = "gemini-3.5-flash-lite"
+    generate_hypotheses: bool = True
+
+
+def _serialize_val_project(proj: ValidationProject) -> dict[str, Any]:
+    refreshed = proj.refresh_all()
+    return {
+        **refreshed.model_dump(),
+        "pain_summary": summarize_pain_points(refreshed.reviews),
+        "meta_links": build_meta_ad_links(refreshed.category_keyword or refreshed.name),
+    }
+
+
+@app.get("/api/validation/projects")
+def list_validation_projects():
+    projects = val_store.list_projects()
+    return {"projects": [_serialize_val_project(p) for p in projects]}
+
+
+@app.post("/api/validation/projects")
+def create_validation_project(req: CreateValidationProjectRequest):
+    if req.seed_sample:
+        proj = val_store.save_project(build_starter_sample_project())
+    else:
+        name = req.name.strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="프로젝트 이름을 입력해 주세요.")
+        proj = val_store.save_project(
+            ValidationProject(
+                name=name,
+                category_keyword=(req.category_keyword or name).strip(),
+                notes=req.notes.strip(),
+            )
+        )
+    return _serialize_val_project(proj)
+
+
+@app.get("/api/validation/projects/{project_id}")
+def get_validation_project(project_id: str):
+    proj = val_store.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="검증 프로젝트를 찾을 수 없습니다.")
+    return _serialize_val_project(proj)
+
+
+@app.put("/api/validation/projects/{project_id}")
+def update_validation_project(project_id: str, payload: dict[str, Any]):
+    existing = val_store.get_project(project_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="검증 프로젝트를 찾을 수 없습니다.")
+    merged = {**existing.model_dump(), **payload, "project_id": project_id}
+    try:
+        updated = ValidationProject.model_validate(merged)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"잘못된 데이터 형식: {exc}") from exc
+    saved = val_store.save_project(updated)
+    return _serialize_val_project(saved)
+
+
+@app.delete("/api/validation/projects/{project_id}")
+def delete_validation_project(project_id: str):
+    ok = val_store.delete_project(project_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="검증 프로젝트를 찾을 수 없습니다.")
+    return {"deleted": True, "project_id": project_id}
+
+
+@app.post("/api/validation/projects/{project_id}/reviews/bulk")
+def bulk_add_validation_reviews(project_id: str, req: BulkReviewPasteRequest):
+    proj = val_store.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="검증 프로젝트를 찾을 수 없습니다.")
+    plat = req.default_platform if req.default_platform in ("naver", "coupang", "other") else "naver"
+    added = parse_bulk_reviews(
+        req.raw_text,
+        default_platform=plat,  # type: ignore[arg-type]
+        default_product=req.default_product.strip(),
+        default_rating=max(1, min(5, int(req.default_rating or 2))),
+    )
+    if not added:
+        raise HTTPException(status_code=400, detail="파싱할 리뷰 문장이 없습니다.")
+    proj.reviews.extend(added)
+    saved = val_store.save_project(proj)
+    return {"added_count": len(added), "project": _serialize_val_project(saved)}
+
+
+@app.post("/api/validation/projects/{project_id}/analyze")
+def analyze_validation_project(project_id: str, req: AnalyzeValidationRequest):
+    proj = val_store.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="검증 프로젝트를 찾을 수 없습니다.")
+    analyzed, summary = analyze_reviews(
+        proj.reviews,
+        use_llm=req.use_llm,
+        gemini_model=req.gemini_model,
+    )
+    proj.reviews = analyzed
+    if req.generate_hypotheses:
+        proj.hypotheses = generate_hypothesis_drafts(proj)
+    saved = val_store.save_project(proj)
+    return {"engine_used": summary.get("engine_used", "rule_local"), "project": _serialize_val_project(saved)}
+
+
+@app.get("/api/validation/projects/{project_id}/export/{tab}")
+def export_validation_csv(project_id: str, tab: str):
+    proj = val_store.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="검증 프로젝트를 찾을 수 없습니다.")
+    csvs = export_project_csvs(proj)
+    fname = f"{tab}.csv"
+    if fname not in csvs:
+        raise HTTPException(status_code=400, detail="tab은 meta_ads, reviews, hypotheses 중 하나여야 합니다.")
+    return Response(
+        content=csvs[fname].encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{project_id}_{fname}"'},
+    )
 
 
 @app.get("/api/stream")

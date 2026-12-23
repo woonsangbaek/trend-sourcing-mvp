@@ -1,6 +1,6 @@
 import { Dag2DRenderer } from "./dag2d.js";
-import { Dag3DRenderer } from "./dag3d.js";
 import { bindLightboxClicks, esc, intentBadgesHtml, renderFrameStrip, renderNodeInspector } from "./inspector.js";
+import { ValidationLabUI } from "./validationLab.js";
 
 const state = {
   dag: { nodes: [], edges: [] },
@@ -32,7 +32,11 @@ const nodesEl = document.getElementById("dag2dNodes");
 const inspectorPane = document.getElementById("inspectorPane");
 
 const dag2d = new Dag2DRenderer(edgesSvg, nodesEl, selectNode);
-const dag3d = new Dag3DRenderer(document.getElementById("dag3dContainer"), selectNode);
+const vlab = new ValidationLabUI(
+  document.getElementById("stageValidationLab"),
+  (m) => toast(m),
+  () => ({ hasKey: !!state.env_status?.gemini_key, model: state.selectedGeminiModel })
+);
 
 function toast(msg) {
   const stack = document.getElementById("toastStack");
@@ -73,8 +77,6 @@ function renderHeader() {
 function renderDag() {
   if (state.canvasMode === "2d") {
     dag2d.render(state.dag.nodes, state.dag.edges, state.selectedNodeId);
-  } else {
-    dag3d.render(state.dag.nodes, state.dag.edges, state.selectedNodeId);
   }
 }
 
@@ -831,27 +833,31 @@ document.querySelectorAll(".nav-tab").forEach((tab) => {
   });
 });
 
-// 2D / 3D Canvas Switcher
+// 2D Flow / Validation Lab Switcher (replaces removed 3D Three.js tab)
 document.getElementById("btnCanvas2D").addEventListener("click", () => {
   state.canvasMode = "2d";
   document.getElementById("btnCanvas2D").classList.add("active");
-  document.getElementById("btnCanvas3D").classList.remove("active");
+  document.getElementById("btnValidationLab").classList.remove("active");
   document.getElementById("stage2D").classList.add("active");
-  document.getElementById("stage3D").classList.remove("active");
+  document.getElementById("stageValidationLab").classList.remove("active");
+  document.getElementById("workflowSplit").classList.remove("vlab-full");
   renderDag();
 });
-document.getElementById("btnCanvas3D").addEventListener("click", () => {
-  state.canvasMode = "3d";
-  document.getElementById("btnCanvas3D").classList.add("active");
+document.getElementById("btnValidationLab").addEventListener("click", () => {
+  state.canvasMode = "validation";
+  document.getElementById("btnValidationLab").classList.add("active");
   document.getElementById("btnCanvas2D").classList.remove("active");
-  document.getElementById("stage3D").classList.add("active");
+  document.getElementById("stageValidationLab").classList.add("active");
   document.getElementById("stage2D").classList.remove("active");
-  renderDag();
-  setTimeout(() => dag3d.resize(), 60);
+  document.getElementById("workflowSplit").classList.add("vlab-full");
+  vlab.load();
 });
 document.getElementById("btnResetView").addEventListener("click", () => {
-  if (state.canvasMode === "3d") dag3d.resetCamera();
-  else document.getElementById("dag2dViewport").scrollTo({ left: 0, behavior: "smooth" });
+  if (state.canvasMode === "validation") {
+    vlab.load(true);
+  } else {
+    document.getElementById("dag2dViewport").scrollTo({ left: 0, behavior: "smooth" });
+  }
 });
 document.getElementById("btnToggleLog").addEventListener("click", (e) => {
   const strip = document.getElementById("logStrip");

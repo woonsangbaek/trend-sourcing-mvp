@@ -427,23 +427,90 @@ html, body {
   color: var(--ink-secondary);
 }
 
-/* 3D Three.js Stage */
-.dag3d-container {
-  width: 100%;
-  height: 100%;
+/* Validation Lab Stage (replaces 3D Three.js) */
+.workflow-split.vlab-full {
+  grid-template-columns: minmax(0, 1fr);
 }
-.canvas-hint-3d {
-  position: absolute;
-  bottom: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  background: rgba(255, 255, 255, 0.88);
-  border: 1px solid var(--border);
-  border-radius: 99px;
-  padding: 4px 12px;
+.workflow-split.vlab-full .inspector-pane {
+  display: none;
+}
+.vlab-stage {
+  overflow-y: auto;
+  background: var(--bg);
+}
+.vlab-wrap {
+  max-width: 1380px;
+  margin: 0 auto;
+  padding: 18px 22px 48px;
+}
+.vlab-topbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.vlab-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.vlab-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+.vlab-export-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.vlab-form-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px 10px;
+  margin-top: 6px;
+}
+@media (max-width: 960px) {
+  .vlab-form-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.vlab-form-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
   font-size: 11px;
+  font-weight: 600;
   color: var(--ink-secondary);
-  pointer-events: none;
+}
+.vlab-bar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.vlab-bar-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.vlab-bar-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 99px;
+  background: var(--surface-muted);
+  overflow: hidden;
+}
+.vlab-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
 }
 
 /* Log Strip */
