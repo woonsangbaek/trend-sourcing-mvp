@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 # Risk indicator regexes for 1st-pass compliance screening (KC / MFDS / IP)
 KC_PATTERNS = r"(충전기|보조배터리|어댑터|전선|블루투스|이어폰|마사지기|헤어드라이기|고데기|무선|가습기|led|램프|장난감|유아|아기|전동|heater|charger|lamp|wireless|bluetooth|baby|kids)"
 MFDS_PATTERNS = r"(화장품|세럼|크림|마스크팩|앰플|선크림|립|영양제|비타민|다이어트|콜라겐|치약|칫솔|식기|텀블러|프라이팬|도마|식품|skincare|serum|vitamin|supplement|cosmetic|cup|bottle|pan|food)"
-IP_PATTERNS = r"(apple|iphone|airpods|magsafe|samsung|galaxy|sony|dyson|lego|disney|sanrio|pokemon|nike|adidas|chanel|gucci|스타벅스|다이슨|애플|아이폰|에어팟|삼성|갤럭시|디즈니|산리오|포켓몬)"
+IP_PATTERNS = r"(apple|iphone|airpods|magsafe|samsung|galaxy|sony|dyson|lego|disney|sanrio|pokemon|barbie|mattel|hello\s*kitty|nike|adidas|chanel|gucci|스타벅스|다이슨|애플|아이폰|에어팟|삼성|갤럭시|디즈니|산리오|포켓몬|바비(?!큐|q|Q|s)|마텔|헬로키티|짱구|카카오프렌즈|라인프렌즈)"
 
 PRODUCT_HINTS = r"(꿀템|추천|리뷰|정리|수납|홀더|거치대|선반|케이블|청소|미니|휴대용|무선|자석|주방|욕실|데스크|책상|가젯|아이디어|신박템|쿠팡|알리|다이소|아마존|세트|물컵|티포트|세정|스프레이|브러시|케이스|매트|러그|amazon|finds|gadget|organizer|holder|magnetic|stand|cleaner|lamp|kitchen|desk|tool|hack|must have|buy|spray|foam|stain|scrubber|loofah|silicone|rug|keyboard|bottle|cup|brush|light|rack|shelf|hook|set|kit|bag)"
 COMEDY_NON_PRODUCT = r"(빌런|퇴치|공감|면접|코미디|유머|스케치|상황극|썰|성형중독|제비뽑기|좀비|월급|브이로그|vlog|meme|prank|comedy)"

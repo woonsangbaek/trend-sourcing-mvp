@@ -22,6 +22,7 @@ from core.commerce_sources import (
 )
 from core.models import ReviewDecision
 from core.pipeline import WorkflowOrchestrator
+from core.platform_benchmarks import build_platform_intel_report
 from core.query_engine import augment_queries, load_yaml_safe
 from core.storage import UnifiedStore
 from core.store_adapters import build_shopify_draft, build_smartstore_draft
@@ -234,6 +235,7 @@ def get_state():
         "env_status": env_status,
         "gemini_models": GEMINI_MODELS,
         "commerce_launchpad": CURATED_RESEARCH_LAUNCHPAD,
+        "platform_intel_summary": build_platform_intel_report(candidates)["summary"],
         "workflow_config": {
             "default_user_queries": cfg.get("discovery", {}).get("default_user_queries", []),
             "trend_queries": cfg.get("discovery", {}).get("trend_queries", []),
@@ -638,6 +640,12 @@ def import_commerce_signals(req: CommerceImportRequest):
         f"커머스 시그널 유입 완료: 신규 {imported}건, 갱신 {updated}건",
     )
     return {"imported": imported, "updated": updated, "item_ids": item_ids}
+
+
+@app.get("/api/intel/platforms")
+def get_platform_intel():
+    candidates = store.list_candidates()
+    return build_platform_intel_report(candidates)
 
 
 @app.get("/api/stream")

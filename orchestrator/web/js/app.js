@@ -13,6 +13,8 @@ const state = {
   gemini_models: [],
   commerce_launchpad: [],
   datalabResult: null,
+  platformIntel: null,
+  intelVerdictFilter: "all",
   research_jobs: [],
   runs: [],
   logs: [],
@@ -632,6 +634,175 @@ function connectSSE() {
   };
 }
 
+async function loadPlatformIntel() {
+  const res = await fetch("/api/intel/platforms");
+  if (!res.ok) return toast("플랫폼 인텔리전스 조회 실패");
+  state.platformIntel = await res.json();
+  renderPlatformIntel();
+}
+
+function renderPlatformIntel() {
+  const el = document.getElementById("intelContainer");
+  if (!el) return;
+  const data = state.platformIntel;
+  if (!data) {
+    el.innerHTML = `<div class="hint-note">플랫폼별 탑셀러 카테고리 및 현재 서버 아이템 검증 결과를 불러오는 중입니다...</div>`;
+    return;
+  }
+
+  const s = data.summary || {};
+  const fitBadge = (fit) => {
+    if (fit === "high") return `<span class="tag tag-ok">적합(상)</span>`;
+    if (fit === "medium") return `<span class="tag tag-ko">조건부(중)</span>`;
+    if (fit === "avoid") return `<span class="tag tag-risk">제외</span>`;
+    return `<span class="tag tag-warn">주의(하)</span>`;
+  };
+  const verdictBadge = (v, label) => {
+    const cls =
+      v === "TEST_GO" ? "tag-ok" :
+      v === "BUNDLE_REQUIRED" ? "tag-ko" :
+      v === "BLOCKED_IP" ? "tag-risk" :
+      "tag-warn";
+    return `<span class="tag ${cls}">${esc(label)}</span>`;
+  };
+
+  const benchCards = (data.benchmarks || [])
+    .map(
+      (b) => `
+      <div class="ops-card">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+          <h3 style="margin:0;">${esc(b.name)}</h3>
+          <span class="tag tag-en">${b.categories.length}개 카테고리</span>
+        </div>
+        <div style="font-size:11px;color:var(--ink-muted);margin:4px 0 8px;">${esc(b.source_label)}</div>
+        <div class="hint-note" style="margin-bottom:10px;font-size:11.5px;">${esc(b.market_snapshot)}</div>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          ${b.categories
+            .map(
+              (cat) => `
+            <div class="mini-card">
+              <div class="mini-card-head">
+                <strong class="mini-title">${esc(cat.name)}</strong>
+                <span class="tag tag-ok">${esc(cat.price_band)}</span>
+              </div>
+              <div style="font-size:11px;color:var(--ink);font-weight:600;margin-top:2px;">${esc(cat.rank_or_growth)}</div>
+              <div style="font-size:11px;color:var(--ink-secondary);margin-top:3px;">타깃: ${esc(cat.fit_2040)}</div>
+              <div class="tag-row" style="margin-top:4px;">
+                ${(cat.product_lines || []).map((p) => `<span class="tag">${esc(p)}</span>`).join("")}
+              </div>
+              <div style="font-size:10.5px;color:#92400e;margin-top:4px;">주의: ${esc(cat.risk)}</div>
+            </div>`
+            )
+            .join("")}
+        </div>
+      </div>`
+    )
+    .join("");
+
+  const vf = state.intelVerdictFilter || "all";
+  const rows = (data.items || []).filter((item) => {
+    if (vf === "go") return item.verdict === "TEST_GO";
+    if (vf === "bundle") return item.verdict === "BUNDLE_REQUIRED" || item.verdict === "COMPLIANCE_REQUIRED";
+    if (vf === "caution") return item.verdict === "CAUTION_SATURATED" || item.verdict === "CAUTION_AI_SLOP";
+    if (vf === "blocked") return item.verdict === "BLOCKED_IP";
+    return true;
+  });
+
+  el.innerHTML = `
+    <div class="section-bar">
+      <div>
+        <h2 class="section-title">플랫폼별 탑셀러 카테고리 · 현재 아이템 실판매 검증</h2>
+        <p class="section-desc">서버의 고구매의도 통과 아이템이 네이버 스마트스토어·쇼피(SEA/TW)·Shopify에서 실제 수익성과 리스크를 통과하는지 점검합니다.</p>
+      </div>
+      <div class="chip-filters" id="intelFilters">
+        <button class="chip-btn ${vf === "all" ? "active" : ""}" data-if="all">전체 (${s.evaluated_passed || 0})</button>
+        <button class="chip-btn ${vf === "go" ? "active" : ""}" data-if="go">테스트 추천 (${s.test_go_count || 0})</button>
+        <button class="chip-btn ${vf === "bundle" ? "active" : ""}" data-if="bundle">세트화/인증 (${(s.bundle_count || 0) + (s.compliance_count || 0)})</button>
+        <button class="chip-btn ${vf === "caution" ? "active" : ""}" data-if="caution">포화/AI주의 (${s.caution_count || 0})</button>
+        <button class="chip-btn ${vf === "blocked" ? "active" : ""}" data-if="blocked">IP 차단 (${s.blocked_ip_count || 0})</button>
+      </div>
+    </div>
+
+    <div class="hint-note ${state.env_status?.naver_search_api ? "" : "warn"}" style="margin-bottom:14px;">
+      ${esc(data.methodology_note)}
+      <br/><strong>실시간 API 상태:</strong>
+      Naver Shopping API ${state.env_status?.naver_search_api ? "연동됨" : "미설정(1클릭 검색 링크 제공)"} ·
+      Shopee Partner API 미설정(쇼피코리아 2026 공식 리포트 + SG/MY/TW 1클릭 검색 링크 제공)
+    </div>
+
+    <div class="kpi-row" style="grid-template-columns:repeat(5, minmax(0, 1fr));margin-bottom:16px;">
+      <div class="kpi-box"><div class="kpi-label">검증 대상</div><div class="kpi-val">${s.evaluated_passed || 0}건</div></div>
+      <div class="kpi-box"><div class="kpi-label">테스트 추천</div><div class="kpi-val" style="color:var(--emerald);">${s.test_go_count || 0}건</div></div>
+      <div class="kpi-box"><div class="kpi-label">세트화/인증</div><div class="kpi-val">${(s.bundle_count || 0) + (s.compliance_count || 0)}건</div></div>
+      <div class="kpi-box"><div class="kpi-label">포화/AI주의</div><div class="kpi-val" style="color:var(--amber);">${s.caution_count || 0}건</div></div>
+      <div class="kpi-box"><div class="kpi-label">IP 차단</div><div class="kpi-val" style="color:var(--rose);">${s.blocked_ip_count || 0}건</div></div>
+    </div>
+
+    <div class="ops-card" style="margin-bottom:16px;overflow-x:auto;">
+      <h3 style="margin-top:0;">현재 서버 트렌딩 아이템 교차 검증 (${rows.length}건)</h3>
+      ${
+        rows.length
+          ? `<table class="query-table" style="min-width:960px;">
+              <thead>
+                <tr>
+                  <th>아이템 (점수 / 구독자대비)</th>
+                  <th>판정</th>
+                  <th>네이버</th>
+                  <th>쇼피</th>
+                  <th>Shopify</th>
+                  <th>시장 가격대 · 검증 근거</th>
+                  <th>실판매 확인</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${rows
+                  .map(
+                    (r) => `
+                  <tr>
+                    <td style="max-width:250px;">
+                      <a href="${esc(r.source_url)}" target="_blank" rel="noopener"><strong>${esc(r.title)}</strong> ↗</a>
+                      <div style="font-size:10.5px;color:var(--ink-muted);margin-top:2px;">@${esc(r.author)} · 구매의도 ${Number(r.purchase_intent_score).toFixed(0)}점 · ${Math.round(r.views_to_subs_ratio || 0).toLocaleString()}x</div>
+                    </td>
+                    <td>${verdictBadge(r.verdict, r.verdict_ko)}</td>
+                    <td>${fitBadge(r.naver_fit)}</td>
+                    <td>${fitBadge(r.shopee_fit)}${r.shopee_markets?.length ? `<div style="font-size:10px;color:var(--ink-muted);margin-top:2px;">${esc(r.shopee_markets.join("/"))}</div>` : ""}</td>
+                    <td>${fitBadge(r.shopify_fit)}</td>
+                    <td style="max-width:300px;font-size:11px;">
+                      <div><strong>${esc(r.price_band_krw)}</strong></div>
+                      <div style="color:var(--ink-secondary);margin-top:2px;">${esc(r.evidence)}</div>
+                    </td>
+                    <td>
+                      <div style="display:flex;flex-wrap:wrap;gap:4px;">
+                        <a class="btn btn-ghost btn-sm" href="${esc(r.verification_urls.naver)}" target="_blank" rel="noopener">네이버↗</a>
+                        <a class="btn btn-ghost btn-sm" href="${esc(r.verification_urls.coupang)}" target="_blank" rel="noopener">쿠팡↗</a>
+                        <a class="btn btn-ghost btn-sm" href="${esc(r.verification_urls.shopee_sg)}" target="_blank" rel="noopener">Shopee SG↗</a>
+                        <a class="btn btn-ghost btn-sm" href="${esc(r.verification_urls.shopee_tw)}" target="_blank" rel="noopener">Shopee TW↗</a>
+                        <a class="btn btn-ghost btn-sm" href="${esc(r.verification_urls.daiso)}" target="_blank" rel="noopener">다이소↗</a>
+                      </div>
+                    </td>
+                  </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>`
+          : `<div class="hint-note">해당 필터 조건에 맞는 검증 아이템이 없습니다.</div>`
+      }
+    </div>
+
+    <h3 style="margin:0 0 10px;">플랫폼별 탑셀러 카테고리 · 제품군 벤치마크 (2026)</h3>
+    <div class="ops-grid">
+      ${benchCards}
+    </div>
+  `;
+
+  el.querySelectorAll("#intelFilters .chip-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.intelVerdictFilter = b.getAttribute("data-if");
+      renderPlatformIntel();
+    });
+  });
+}
+
 // Navigation tabs
 document.querySelectorAll(".nav-tab").forEach((tab) => {
   tab.addEventListener("click", () => {
@@ -647,6 +818,11 @@ document.querySelectorAll(".nav-tab").forEach((tab) => {
     if (target === "drafts") {
       document.getElementById("viewDrafts").classList.add("active");
       renderDrafts();
+    }
+    if (target === "intel") {
+      document.getElementById("viewIntel").classList.add("active");
+      renderPlatformIntel();
+      loadPlatformIntel();
     }
     if (target === "ops") {
       document.getElementById("viewOps").classList.add("active");
